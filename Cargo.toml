@@ -8,7 +8,7 @@ resolver = "2"
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 authors = ["rusty-hiccups contributors"]
 description = "Pure-Rust, CPU-only, ultra-fast, low-memory chromatin loop caller for Micro-C, RCMC, and Hi-C"
 repository = "https://github.com/koensci/rusty-hiccups"
