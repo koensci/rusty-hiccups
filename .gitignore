@@ -1,0 +1,6 @@
+/target
+/data
+*.bedpe
+*.log
+.DS_Store
+biophysical_3d_genome_proposal.md
