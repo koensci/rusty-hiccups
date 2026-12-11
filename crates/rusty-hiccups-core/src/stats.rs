@@ -145,17 +145,41 @@ pub fn poisson_sf(obs: f64, lambda: f64) -> f64 {
     regularized_gamma_p(a, lambda)
 }
 
-/// Map an expected raw count `E >= 0` to its Juicer HiCCUPS logarithmic λ-chunk index.
+/// Fallible mapping of an expected raw count `E >= 0` to its Juicer HiCCUPS
+/// logarithmic λ-chunk index.
+///
+/// Returns `None` for non-finite (`NaN`, `±inf`) or negative `expected` values so
+/// callers never silently route overflowed `+inf` expected counts into λ-chunk `0`.
 ///
 /// - Chunk `0`: `[0, 1]` with upper bound `λ_rv = 1.0`.
 /// - Chunk `c >= 1`: `(2^((c - 1)/3), 2^(c/3)]` with upper bound `λ_rv = 2^(c/3)`.
 #[inline]
-pub fn lambda_chunk_index(expected: f64) -> usize {
-    if !expected.is_finite() || expected <= 1.0 {
-        0
+pub fn try_lambda_chunk_index(expected: f64) -> Option<usize> {
+    if !expected.is_finite() || expected < 0.0 {
+        None
+    } else if expected <= 1.0 {
+        Some(0)
     } else {
-        (expected.log2() * 3.0).ceil().max(1.0) as usize
+        Some((expected.log2() * 3.0).ceil().max(1.0) as usize)
     }
+}
+
+/// Map a finite, non-negative expected raw count `E >= 0` to its Juicer HiCCUPS
+/// logarithmic λ-chunk index.
+///
+/// - Chunk `0`: `[0, 1]` with upper bound `λ_rv = 1.0`.
+/// - Chunk `c >= 1`: `(2^((c - 1)/3), 2^(c/3)]` with upper bound `λ_rv = 2^(c/3)`.
+///
+/// # Preconditions
+/// `expected` must be finite and `>= 0.0` (asserted in debug builds). Prefer
+/// [`try_lambda_chunk_index`] whenever `expected` may be `NaN`, infinite, or negative.
+#[inline]
+pub fn lambda_chunk_index(expected: f64) -> usize {
+    debug_assert!(
+        expected.is_finite() && expected >= 0.0,
+        "lambda_chunk_index requires finite expected >= 0.0, got {expected}"
+    );
+    try_lambda_chunk_index(expected).unwrap_or(0)
 }
 
 /// Upper bound `λ_rv` of λ-chunk `chunk_idx`, used as the conservative Poisson mean
@@ -216,8 +240,7 @@ pub fn score_lambda_chunks(obs_vals: &[f64], expected_vals: &[f64]) -> (Vec<f64>
     let mut max_chunk = 0usize;
     let mut chunk_ids = Vec::with_capacity(n);
     for &e in expected_vals {
-        if e.is_finite() && e >= 0.0 {
-            let cid = lambda_chunk_index(e);
+        if let Some(cid) = try_lambda_chunk_index(e) {
             if cid > max_chunk {
                 max_chunk = cid;
             }
@@ -503,6 +526,29 @@ mod tests {
 
         assert_eq!(lambda_chunk_index(2.0), 3);
         assert!((lambda_chunk_upper(3) - 2.0).abs() < 1e-15);
+
+        assert_eq!(try_lambda_chunk_index(f64::INFINITY), None);
+        assert_eq!(try_lambda_chunk_index(f64::NEG_INFINITY), None);
+        assert_eq!(try_lambda_chunk_index(f64::NAN), None);
+        assert_eq!(try_lambda_chunk_index(-0.1), None);
+        assert_eq!(try_lambda_chunk_index(0.0), Some(0));
+        assert_eq!(try_lambda_chunk_index(2.0), Some(3));
+    }
+
+    #[test]
+    fn score_lambda_chunks_ignores_non_finite_expected() {
+        let obs = vec![50.0, 50.0, 50.0, 50.0];
+        let exp = vec![f64::INFINITY, f64::NAN, -1.0, 1.0];
+        let (p, q) = score_lambda_chunks(&obs, &exp);
+        // Non-finite / negative entries receive p = 1.0, q = 1.0 and do NOT pollute chunk 0.
+        assert_eq!(p[0], 1.0);
+        assert_eq!(q[0], 1.0);
+        assert_eq!(p[1], 1.0);
+        assert_eq!(q[1], 1.0);
+        assert_eq!(p[2], 1.0);
+        assert_eq!(q[2], 1.0);
+        // Entry 3 is the SOLE valid pixel in chunk 0 -> q[3] == p[3] (m = 1, not m = 4!).
+        assert!((q[3] - p[3]).abs() < 1e-15);
     }
 
     #[test]

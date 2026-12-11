@@ -25,7 +25,9 @@ use rayon::prelude::*;
 
 use crate::expected::ExpectedCurve;
 use crate::matrix::{BinMetadata, ChromMatrix};
-use crate::stats::{FourKernelHistograms, lambda_chunk_index, lambda_chunk_upper, poisson_sf};
+use crate::stats::{
+    FourKernelHistograms, lambda_chunk_upper, poisson_sf, try_lambda_chunk_index,
+};
 
 /// Number of candidate rows per parallel slab.
 const SLAB_ROWS: usize = 1024;
@@ -174,7 +176,12 @@ impl CleanExpectedTable {
                     for dc in dc1..=dc2 {
                         let dist = d + dc - dr;
                         if dist >= ignore_diags && dist <= max_exp_d {
-                            sum += expected.get(dist as usize);
+                            let e = expected.get(dist as usize);
+                            if e.is_finite() {
+                                sum += e;
+                            } else {
+                                nan_cnt += 1;
+                            }
                         } else {
                             nan_cnt += 1;
                         }
@@ -381,6 +388,7 @@ fn eval_slab_streaming(
     let r_first = slab_start.saturating_sub(w_u);
     let r_last_needed = (slab_end - 1 + w_u).min(n.saturating_sub(1));
 
+    let max_exp_dist = expected.max_dist();
     let mut sat = RollingDdSat::new(c_min, width, w_u, r_first);
     let mut pushed_up_to: Option<usize> = None;
 
@@ -391,7 +399,7 @@ fn eval_slab_streaming(
             Some(prev) => prev + 1,
         };
         for r in next_r..=target_r {
-            sat.push_row(r, matrix, bins);
+            sat.push_row(r, matrix, bins, max_exp_dist);
             pushed_up_to = Some(r);
         }
 
@@ -439,7 +447,8 @@ fn eval_slab_streaming(
 
             let e_1d = expected.get(d);
             let scale = e_1d * inv_wi * bins.inv_weights[j];
-            if scale <= 0.0 || be.iter().any(|&v| v <= 0.0) {
+            if !scale.is_finite() || scale <= 0.0 || be.iter().any(|&v| !v.is_finite() || v <= 0.0)
+            {
                 continue;
             }
 
@@ -460,16 +469,31 @@ fn eval_slab_streaming(
                 + sat.query_rect(i_s + p + 1, i_s + w, j_s + 1, j_s + w, n);
 
             let bs = [bs_d, bs_ll, bs_h, bs_v];
-            let obs_floor = obs.floor().max(0.0) as u64;
 
-            *total_candidates += 1;
-
+            // Validate all 4 expected_raw values BEFORE recording into histograms so a
+            // non-finite (+inf / NaN) overflow is never silently routed into λ-chunk 0.
             let mut expected_raw = [0.0f64; 4];
-            let mut chunk_ids = [0u16; 4];
+            let mut chunk_ids_usize = [0usize; 4];
+            let mut all_valid = true;
             for k in 0..4 {
                 let e_val = (bs[k] / be[k]) * scale;
+                let Some(cid) = try_lambda_chunk_index(e_val) else {
+                    all_valid = false;
+                    break;
+                };
                 expected_raw[k] = e_val;
-                let cid = lambda_chunk_index(e_val);
+                chunk_ids_usize[k] = cid;
+            }
+            if !all_valid {
+                continue;
+            }
+
+            let obs_floor = obs.floor().max(0.0) as u64;
+            *total_candidates += 1;
+
+            let mut chunk_ids = [0u16; 4];
+            for k in 0..4 {
+                let cid = chunk_ids_usize[k];
                 histograms.record(k, cid, obs_floor);
                 chunk_ids[k] = cid.min(u16::MAX as usize) as u16;
             }
@@ -579,11 +603,12 @@ impl RollingDdSat {
         }
     }
 
-    /// Push row `r` of balanced valid contacts (strictly `c - r >= ignore_diags`) into the ring.
-    fn push_row(&mut self, r: usize, matrix: &ChromMatrix, bins: &BinMetadata) {
+    /// Push row `r` of balanced valid contacts (strictly `ignore_diags <= c - r <= max_exp_dist`) into the ring.
+    fn push_row(&mut self, r: usize, matrix: &ChromMatrix, bins: &BinMetadata, max_exp_dist: usize) {
         self.row_vals.fill(0.0);
         let c_min = self.c_min;
         let c_max_excl = c_min + self.width;
+        let c_upper = c_max_excl.min(r.saturating_add(max_exp_dist).saturating_add(1));
         let ignore_diags = bins.ignore_diags;
 
         if r < matrix.n_bins && bins.valid[r] {
@@ -596,7 +621,7 @@ impl RollingDdSat {
             };
             for k in start_pos..cols.len() {
                 let c = cols[k] as usize;
-                if c >= c_max_excl {
+                if c >= c_upper {
                     break;
                 }
                 if c >= r + ignore_diags && bins.valid[c] {
@@ -712,6 +737,7 @@ fn eval_slab(
     let r_first = slab_start.saturating_sub(w_u);
     let r_last_needed = (slab_end - 1 + w_u).min(n.saturating_sub(1));
 
+    let max_exp_dist = expected.max_dist();
     let mut sat = RollingDdSat::new(c_min, width, w_u, r_first);
     let mut pushed_up_to: Option<usize> = None;
 
@@ -724,7 +750,7 @@ fn eval_slab(
             Some(prev) => prev + 1,
         };
         for r in next_r..=target_r {
-            sat.push_row(r, matrix, bins);
+            sat.push_row(r, matrix, bins, max_exp_dist);
             pushed_up_to = Some(r);
         }
 
@@ -777,11 +803,25 @@ fn eval_slab(
             let e_1d = expected.get(d);
             let inv_bias = inv_wi * bins.inv_weights[j];
             let scale = e_1d * inv_bias;
+            if !scale.is_finite() {
+                continue;
+            }
             let mut expected_raw = [f64::NAN; 4];
-            for k in 0..4 {
-                if be[k] > 0.0 && scale > 0.0 {
-                    expected_raw[k] = (bs[k] / be[k]) * scale;
+            let mut has_nonfinite = false;
+            if scale > 0.0 {
+                for k in 0..4 {
+                    if be[k].is_finite() && be[k] > 0.0 {
+                        let e_val = (bs[k] / be[k]) * scale;
+                        if !e_val.is_finite() {
+                            has_nonfinite = true;
+                            break;
+                        }
+                        expected_raw[k] = e_val;
+                    }
                 }
+            }
+            if has_nonfinite {
+                continue;
             }
 
             let balanced = obs * wi * bins.weights[j];
@@ -830,7 +870,12 @@ fn compute_be_and_nnans_exact(
                 if c >= 0 && c < n && bins.valid[c as usize] {
                     let dist = c - r;
                     if dist >= ignore_diags && dist <= max_exp_d {
-                        sum += expected.get(dist as usize);
+                        let e = expected.get(dist as usize);
+                        if e.is_finite() {
+                            sum += e;
+                        } else {
+                            nan_cnt += 1;
+                        }
                     } else {
                         nan_cnt += 1;
                     }
@@ -918,7 +963,8 @@ mod tests {
                     && bins.valid[c as usize]
                     && c > r
                     && ((c - r) as usize) >= bins.ignore_diags
-                    && (c - r) <= max_exp_d;
+                    && (c - r) <= max_exp_d
+                    && expected.get((c - r) as usize).is_finite();
 
                 if !is_valid {
                     if in_d {
@@ -1214,5 +1260,243 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn streaming_kernels_match_brute_force_outer_band_and_truncated_expected() {
+        let n = 120usize;
+        let spec = KernelSpec::new(2, 5);
+        let max_eval = 40usize;
+        // Matrix stores contacts up to max_eval + 2 * w + 5 so both outer-band (d + 2w)
+        // AND truncated expected (expected.max_dist() < matrix.max_dist_bins) are exercised.
+        let matrix_max_d = max_eval + 2 * spec.w + 5;
+
+        let mut triplets = Vec::new();
+        for i in 0..n {
+            for d in 1..=matrix_max_d {
+                let j = i + d;
+                if j >= n {
+                    break;
+                }
+                if (i * 19 + j * 23) % 5 == 0 {
+                    let val = ((i + 3 * j) % 29 + 1) as f64;
+                    triplets.push((i, j, val));
+                }
+            }
+        }
+        let matrix = ChromMatrix::from_triplets(
+            "chrO".into(),
+            (n * 10_000) as u64,
+            10_000,
+            n,
+            matrix_max_d,
+            triplets,
+        );
+        let mut raw_w = vec![0.04; n];
+        for &g in &[0, 12, 57, 99, 119] {
+            raw_w[g] = f64::NAN;
+        }
+        let bins = BinMetadata::from_weights(raw_w, false, 2);
+
+        // Case A: full `max_eval + 2 * w` expected padding -> zero truncation even at d == max_eval.
+        let exp_full = ExpectedCurve::compute(&matrix, &bins, max_eval + 2 * spec.w);
+        assert_eq!(exp_full.max_dist(), max_eval + 2 * spec.w);
+
+        let stream_full = evaluate_kernels_streaming(
+            &matrix,
+            &bins,
+            &exp_full,
+            KernelEvalConfig {
+                spec,
+                min_dist_bins: spec.w + 1,
+                max_dist_bins: max_eval,
+            },
+            StreamFilter {
+                fdr: 1.0,
+                max_nans_tolerated: u16::MAX,
+                gap_mask: None,
+            },
+        );
+        assert!(
+            stream_full
+                .survivors
+                .iter()
+                .any(|s| (s.j - s.i) as usize == max_eval),
+            "must include pixels at d == max_eval_bins"
+        );
+        for s in &stream_full.survivors {
+            let i = s.i as usize;
+            let j = s.j as usize;
+            let d = j - i;
+            let (ref_bs, ref_be, _) = brute_force_kernels(&matrix, &bins, &exp_full, spec, i, j);
+            let scale = exp_full.get(d) * bins.inv_weights[i] * bins.inv_weights[j];
+            for k in 0..4 {
+                let ref_e = (ref_bs[k] / ref_be[k]) * scale;
+                let tol = 1e-12_f64.max(ref_e.abs() * 1e-12);
+                assert!(
+                    (s.expected_raw[k] - ref_e).abs() <= tol,
+                    "full-band streaming expected_raw mismatch at ({i},{j}) d={d} k={k}: got {} vs ref {}",
+                    s.expected_raw[k],
+                    ref_e
+                );
+            }
+        }
+
+        // Case B: truncated expected (`expected.max_dist() == max_eval < matrix.max_dist_bins`).
+        // RollingDdSat::push_row MUST enforce `c - r <= expected.max_dist()` so bS excludes
+        // matrix entries beyond expected.max_dist() just like bE and brute_force_kernels.
+        let exp_trunc = ExpectedCurve::compute(&matrix, &bins, max_eval);
+        assert!(exp_trunc.max_dist() < matrix.max_dist_bins);
+
+        let cands_trunc = evaluate_kernels(
+            &matrix,
+            &bins,
+            &exp_trunc,
+            KernelEvalConfig {
+                spec,
+                min_dist_bins: spec.w + 1,
+                max_dist_bins: max_eval,
+            },
+        );
+        assert!(
+            cands_trunc
+                .iter()
+                .any(|c| (c.j - c.i) as usize == max_eval)
+        );
+        for cand in &cands_trunc {
+            let (ref_bs, ref_be, ref_nnans) = brute_force_kernels(
+                &matrix,
+                &bins,
+                &exp_trunc,
+                spec,
+                cand.i as usize,
+                cand.j as usize,
+            );
+            assert_eq!(cand.nnans, ref_nnans);
+            for k in 0..4 {
+                let tol_bs = 1e-12_f64.max(ref_bs[k].abs() * 1e-12);
+                let tol_be = 1e-12_f64.max(ref_be[k].abs() * 1e-12);
+                assert!(
+                    (cand.bs[k] - ref_bs[k]).abs() <= tol_bs,
+                    "truncated-expected bS mismatch at ({},{}) k={k}: got {} vs ref {}",
+                    cand.i,
+                    cand.j,
+                    cand.bs[k],
+                    ref_bs[k]
+                );
+                assert!(
+                    (cand.be[k] - ref_be[k]).abs() <= tol_be,
+                    "truncated-expected bE mismatch at ({},{}) k={k}: got {} vs ref {}",
+                    cand.i,
+                    cand.j,
+                    cand.be[k],
+                    ref_be[k]
+                );
+            }
+        }
+
+        let stream_trunc = evaluate_kernels_streaming(
+            &matrix,
+            &bins,
+            &exp_trunc,
+            KernelEvalConfig {
+                spec,
+                min_dist_bins: spec.w + 1,
+                max_dist_bins: max_eval,
+            },
+            StreamFilter {
+                fdr: 1.0,
+                max_nans_tolerated: u16::MAX,
+                gap_mask: None,
+            },
+        );
+        assert!(
+            stream_trunc
+                .survivors
+                .iter()
+                .any(|s| (s.j - s.i) as usize == max_eval)
+        );
+        for s in &stream_trunc.survivors {
+            let i = s.i as usize;
+            let j = s.j as usize;
+            let d = j - i;
+            let (ref_bs, ref_be, _) = brute_force_kernels(&matrix, &bins, &exp_trunc, spec, i, j);
+            let scale = exp_trunc.get(d) * bins.inv_weights[i] * bins.inv_weights[j];
+            for k in 0..4 {
+                let ref_e = (ref_bs[k] / ref_be[k]) * scale;
+                let tol = 1e-12_f64.max(ref_e.abs() * 1e-12);
+                assert!(
+                    (s.expected_raw[k] - ref_e).abs() <= tol,
+                    "truncated-expected streaming expected_raw mismatch at ({i},{j}) d={d} k={k}: got {} vs ref {}",
+                    s.expected_raw[k],
+                    ref_e
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_expected_raw_is_skipped_and_never_routed_to_chunk_zero() {
+        let n = 40usize;
+        let max_d = 25usize;
+        let mut triplets = Vec::new();
+        for i in 0..n {
+            for d in 2..=max_d {
+                let j = i + d;
+                if j >= n {
+                    break;
+                }
+                triplets.push((i, j, 10.0));
+            }
+        }
+        let matrix = ChromMatrix::from_triplets("chrInf".into(), 400_000, 10_000, n, max_d, triplets);
+        // Bin 10 and bin 20 have tiny sub-scale weights so `inv_weights[10] * inv_weights[20]` overflows to `+inf`,
+        // while all other bins have normal weights `1.0`.
+        let mut raw_w = vec![1.0f64; n];
+        raw_w[10] = 1e-200;
+        raw_w[20] = 1e-200;
+        let bins = BinMetadata::from_weights(raw_w, false, 2);
+        let expected = ExpectedCurve::compute(&matrix, &bins, max_d);
+        let spec = KernelSpec::new(1, 3);
+
+        let stream = evaluate_kernels_streaming(
+            &matrix,
+            &bins,
+            &expected,
+            KernelEvalConfig {
+                spec,
+                min_dist_bins: 10,
+                max_dist_bins: 10,
+            },
+            StreamFilter {
+                fdr: 1.0,
+                max_nans_tolerated: 1,
+                gap_mask: None,
+            },
+        );
+        // Pixel (10, 20) has `inv_w[10] * inv_w[20] == +inf` and MUST NOT appear in survivors.
+        assert!(
+            !stream.survivors.iter().any(|s| s.i == 10 && s.j == 20),
+            "overflowed pixel (10, 20) must be skipped, not routed into λ-chunk 0"
+        );
+        // Every surviving pixel must have strictly finite expected_raw.
+        for s in &stream.survivors {
+            assert!(s.expected_raw.iter().all(|e| e.is_finite() && *e >= 0.0));
+        }
+
+        let cands = evaluate_kernels(
+            &matrix,
+            &bins,
+            &expected,
+            KernelEvalConfig {
+                spec,
+                min_dist_bins: 10,
+                max_dist_bins: 10,
+            },
+        );
+        assert!(
+            !cands.iter().any(|c| c.i == 10 && c.j == 20),
+            "evaluate_kernels must also skip pixels with non-finite scale / expected_raw"
+        );
     }
 }

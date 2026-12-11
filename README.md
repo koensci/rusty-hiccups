@@ -5,12 +5,12 @@ Pure-Rust, CPU-only, ultra-fast, low-memory chromatin loop caller implementing t
 ## Architecture
 
 - **`crates/rusty-hiccups-core`** (100% safe Rust, `#![forbid(unsafe_code)]`):
-  - `matrix`: Sparse upper-triangular banded CSR per chromosome (`1 <= j - i <= max_dist_bins`), decoupled from `BinMetadata` (`weight`, `valid`, O(1) bad-bin prefix queries).
-  - `io`: Streaming pure-Rust HDF5 `.mcool`/`.cool` reader (`hdf5-pure`, `File::open_streaming` + cached dataset handles + bounded hyperslab chunk reads, optional `hdf5-c` feature flag via `hdf5-metno`) and zero-dependency streaming 4DN `.pairs` / `.pairs.gz` reader with cis ICE balancing.
+  - `matrix`: Sparse upper-triangular banded CSR per chromosome (`1 <= j - i <= max_dist_bins`), padded by `2 * max_w` so outer kernel footprints at the boundary of `--max-dist` remain exact, decoupled from `BinMetadata` (`weight`, `valid`, O(1) bad-bin prefix queries).
+  - `io`: Streaming pure-Rust HDF5 `.mcool`/`.cool` reader (`hdf5-pure`, `File::open_streaming` + cached dataset handles + bounded hyperslab chunk reads, optional `hdf5-c` feature flag via `hdf5-metno`) and zero-dependency streaming 4DN `.pairs` / `.pairs.gz` reader with on-the-fly cis contact aggregation and ICE balancing.
   - `expected`: Bitset-accelerated exact cis-diagonal expected curve $E(d)$ matching Cooler / `cooltools.expected_cis`.
   - `kernels`: Slab-partitioned rolling 2D double-double summed-area table (`~1–3 MB` L2-resident scratch per thread, zero floating-point cancellation) for `bS`, paired with an O(1) clean-window 1D lookup + exact gap-masked fallback (`--max-nans-tolerated`, default `1`) for `bE`.
-  - `stats`: Direct Lanczos `ln_gamma` + regularized incomplete gamma `poisson_sf` (accurate down to `~1e-308`, no `1 - cdf` underflow) and exact streaming histogram λ-chunked Benjamini–Hochberg FDR (`O(distinct_obs)` memory instead of materializing all candidate pixels).
-  - `cluster` & `caller`: Deterministic Juicer centroid radius clustering with bounded expansion (`--max-cluster-radius`, default `2 * radius_bp` to prevent snowballing on dense rearranged/pericentromeric blocks), post-clustering fold/singleton filtering, and BEDPE output.
+  - `stats`: Direct Lanczos `ln_gamma` + regularized incomplete gamma `poisson_sf` (accurate down to `~1e-308`, no `1 - cdf` underflow) and two-phase **genome-wide pooled** streaming histogram λ-chunked Benjamini–Hochberg FDR (`O(distinct_obs)` memory while keeping only one chromosome CSR slab in RAM at a time).
+  - `cluster` & `caller`: Deterministic Juicer centroid radius clustering with fold-enrichment seed guarding (`--double-fold 1.75`, `--single-fold 2.0`, `--hv-fold 1.5` matching `cooltools dots`, or `--hv-fold 0` for strict Rao et al. 2014 no-HV-fold), bounded expansion (`--max-cluster-radius`, default `2 * radius_bp` to prevent snowballing on dense rearranged/pericentromeric blocks), singleton `sum_q <= 0.02` filtering, and BEDPE output.
 - **`crates/rusty-hiccups-cli`** (`#![forbid(unsafe_code)]`):
   - Thin `clap` CLI processing one chromosome at a time while saturating all `-t` Rayon threads across intra-chromosome slabs and λ-chunks with 100% bit-for-bit determinism.
 
@@ -30,33 +30,53 @@ rusty-hiccups input.mcool::resolutions/10000 -t 8 -v -o loops_10kb.bedpe
 rusty-hiccups sample.1kb.cool --weight-name obj_weight -t 8 -o loops_1kb.bedpe
 
 # Call loops at 1 kb on a single chromosome with custom (p, w) and cluster cap
-rusty-hiccups input.mcool -r 1000 -c chr2 --pw 4 --ww 7 --max-cluster-radius 16000 -t 8 -o loops_1kb.bedpe
+rusty-hiccups input.mcool -r 1000 -c chr2 --pw 5 --ww 10 --max-cluster-radius 8000 -t 8 -o loops_1kb.bedpe
 
 # Call loops directly from a 4DN .pairs.gz contact file (bins + ICE balances automatically)
 rusty-hiccups contacts.pairs.gz -r 5000 -t 8 -o loops_5kb.bedpe
 ```
 
-## Benchmarks (Apple Silicon, `-t 8`)
+## Benchmarks (Apple Silicon, `-t 8` / `-p 8`, `--fdr 0.1`)
+
+All `cooltools` 0.7.1 reference runs use matched `--fdr 0.1` (note: `cooltools dots` CLI defaults to `--fdr 0.02`) and `--num-lambda-bins 50` (note: `cooltools` default `40`/`45` overflows on deep high-resolution maps where local expected counts exceed `2^(40/3) = 10,321` / `8,192`). Wall times include both `cooltools expected-cis` and `cooltools dots`; peak RSS is measured via `/usr/bin/time -l`.
 
 ### `HFF_MicroC.mcool` (`chr2`, 242 Mb)
 
-| Resolution | Caller | Wall Time | Peak RSS | Loops | Parity vs `cooltools dots` |
-|---|---|---:|---:|---:|---|
-| 10 kb | **`rusty-hiccups`** | **0.79 s** | **498 MB** | 2,134 | **95.3% / 96.5%** (±20 kb, Jaccard **0.921**); **2,000 exact pixel matches** |
-| 10 kb | `cooltools` 0.7.1 (`expected-cis` + `dots`) | 11.62 s | 3.40 GB | 2,118 | Reference |
-| 1 kb (40.3M px) | **`rusty-hiccups`** | **3.10 s** | **1.34 GB** | 1,550 | **37.7× faster**, **2.6× less peak RAM** |
-| 1 kb (40.3M px) | `cooltools` 0.7.1 (`expected-cis` + `dots`) | 116.97 s | 3.52 GB | 1,593 | Reference |
+| Resolution | Caller | Wall Time | Peak RSS | Loops | Exact Matches | Parity vs `cooltools` (P / R / J) |
+|---|---|---:|---:|---:|---:|---|
+| 10 kb | **`rusty-hiccups`** | **0.87 s** | **431 MB** | 2,281 | **2,032** | **91.2% / 98.6% / J = 0.897** (±20 kb); **34.1× faster**, **8.1× less RAM** |
+| 10 kb | `cooltools` 0.7.1 CLI (`expected-cis` + `dots`) | 29.61 s | 3.40 GB | 2,118 | — | Reference (`--max-loci-separation 10000000 --clustering-radius 20000 --num-lambda-bins 50 --fdr 0.1`) |
+| 1 kb (`p=5, w=10`) | **`rusty-hiccups`** | **2.85 s** | **1.31 GB** | 2,024 | **1,746** | **91.1% / 92.6% / J = 0.848** (±5 kb); **94.1× faster**, **2.7× less RAM** |
+| 1 kb (`p=5, w=10`) | `cooltools` 0.7.1 Python API* | 268.01 s | 3.52 GB | 1,986 | — | Reference (`tile_size=1000000`, `n_lambda_bins=50`, `lambda_bin_fdr=0.1`) |
 
-Across all 2,000 exact-matched 10 kb `chr2` loops between `rusty-hiccups` and `cooltools dots`, all 4 local expected backgrounds (`Donut`, `Lower-Left`, `Horizontal`, `Vertical`) correlate at **Pearson $r = 1.000000000000$**, and all 4 $-\log_{10}(q)$ values correlate at **Pearson $r \ge 0.9999998$**. Output is 100% bit-for-bit identical across `-t 1` and `-t 8`.
+*\*`cooltools dots` CLI rejects `< 4 kb` resolutions (`recommend_kernels` raises `ValueError`); `1 kb` parity was measured using `cooltools.dots()` via the Python API with matched `get_kernel(10, 5, ...)` kernels.*
 
-### Whole-Genome Human Micro-C (ENCODE A673, 1.68B contacts, 24 chroms)
+Output is **100% bit-for-bit identical** (SHA-256 verified) across `-t 1` and `-t 8`. Note that `rusty-hiccups` calls slightly more loops than `cooltools` (`2,281` vs `2,118` on `chr2 10 kb`) in part because its clustering guards against stripe-adjacent pixels that fail `--hv-fold` swallowing valid neighboring loop summits, rescuing fold-passing calls without sacrificing recall (`98.6%`).
 
-| Resolution | Caller | Wall Time | Peak RSS | Loops | Notes |
-|---|---|---:|---:|---:|---|
-| 10 kb | **`rusty-hiccups`** | **13.05 s** | **1.53 GB** | 40,552 | **8.3× faster**, **2.8× less RAM**; max cluster radius `20 kb` |
-| 10 kb | `cooltools` 0.7.1 (`expected-cis` + `dots`) | 107.96 s | 4.29 GB | 38,308 | Reference |
-| 5 kb | **`rusty-hiccups`** | **18.71 s** | **2.58 GB** | 41,610 | **16.3× faster**, **1.9× less RAM**; **34,410 exact pixel matches** (93.4% recall ±20 kb, Jaccard **0.811**) |
-| 5 kb | `cooltools` 0.7.1 (`expected-cis` + `dots`) | 304.42 s | 4.80 GB | 38,782 | Reference (`13.1 s` expected + `289.8 s` dots) |
-| 1 kb | **`rusty-hiccups`** | **28.44 s** | **3.59 GB** | 43,648 | `chr1` in **3.03 s** (`1.92 s` I/O + `1.11 s` compute) |
-| 1 kb | `cooltools` 0.7.1 (`expected-cis` + `dots`) | >786.5 s (failed) | 5.57 GB | — | Errored after pass 1 (`13m 07s`) on default `n_lambda_bins=40` (`la_exp > 8192.0`) |
-| 500 bp (`--max-dist 1000000`) | **`rusty-hiccups`** | **33.22 s** | **3.70 GB** | 22,607 | Whole genome `< 35 s`, `< 4 GB` |
+### Whole-Genome Human Micro-C (ENCODE A673, 1.68B contacts, 24 chroms, `--weight-name obj_weight`)
+
+| Resolution | Caller | Wall Time | Peak RSS | Loops | Exact Matches | Parity vs `cooltools` (P / R / J) / Notes |
+|---|---|---:|---:|---:|---:|---|
+| 10 kb | **`rusty-hiccups`** | **13.71 s** | **1.98 GB** | 40,435 | **35,197** | **91.0% / 96.9% / J = 0.877** (±20 kb); **7.7× faster**, **2.2× less RAM** |
+| 10 kb | `cooltools` 0.7.1 CLI (`expected-cis` + `dots`) | 105.30 s | 4.30 GB | 38,308 | — | Reference (`--clr-weight-name obj_weight --fdr 0.1 --num-lambda-bins 50`) |
+| 5 kb | **`rusty-hiccups`** | **18.38 s** | **2.98 GB** | 42,037 | **35,175** | **87.4% / 95.3% / J = 0.834** (±20 kb); **17.4× faster**, **1.5× less RAM** |
+| 5 kb | `cooltools` 0.7.1 CLI (`expected-cis` + `dots`) | 319.56 s | 4.46 GB | 38,782 | — | Reference (`--clr-weight-name obj_weight --fdr 0.1 --num-lambda-bins 50`) |
+| 2 kb (`--max-dist 2000000`) | **`rusty-hiccups`** | **25.60 s** | **3.79 GB** | 45,536 | — | `cooltools dots` CLI unsupported (`< 4 kb`) |
+| 1 kb (`--max-dist 2000000`) | **`rusty-hiccups`** | **28.82 s** | **4.64 GB** | 40,638 | — | Whole human genome at 1 kb in `< 30 s` |
+
+## Reproducible Commands
+
+```bash
+# HFF chr2 10 kb parity
+rusty-hiccups HFF_MicroC.mcool::resolutions/10000 -c chr2 --fdr 0.1 --max-dist 10000000 --cluster-radius 20000 -t 8 -o rh_10kb.bedpe
+cooltools expected-cis HFF_MicroC.mcool::resolutions/10000 --view chr2_view.tsv -p 8 -o ct_exp.tsv
+cooltools dots HFF_MicroC.mcool::resolutions/10000 ct_exp.tsv --view chr2_view.tsv -p 8 \
+  --fdr 0.1 --max-loci-separation 10000000 --tile-size 6000000 --clustering-radius 20000 --num-lambda-bins 50 -o ct_10kb.tsv
+
+# Whole-genome ENCODE A673 5 kb parity
+rusty-hiccups ENCFF446XQA.pairs.5kb.cool --weight-name obj_weight --fdr 0.1 --max-dist 10000000 --cluster-radius 20000 -t 8 -o a673_5kb.bedpe
+```
+
+## License
+
+MIT

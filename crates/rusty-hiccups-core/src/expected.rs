@@ -6,7 +6,8 @@ use crate::matrix::{BinMetadata, ChromMatrix};
 #[derive(Debug, Clone)]
 pub struct ExpectedCurve {
     /// Expected balanced contact frequency at distance `d` bins.
-    /// Diagonals `< ignore_diags` or with zero valid pairs have value `0.0`.
+    /// Diagonals `< ignore_diags` have value `0.0`; diagonals `>= ignore_diags`
+    /// with zero valid pairs (`valid_pairs[d] == 0`) have value `f64::NAN`.
     pub values: Vec<f64>,
     /// Number of valid `(i, i + d)` bin pairs on diagonal `d`.
     pub valid_pairs: Vec<u64>,
@@ -51,6 +52,8 @@ impl ExpectedCurve {
         for d in ignore_diags..=max_d {
             if valid_pairs[d] > 0 {
                 values[d] = balanced_sums[d] / (valid_pairs[d] as f64);
+            } else {
+                values[d] = f64::NAN;
             }
         }
 
@@ -287,9 +290,13 @@ pub fn balance_ice(matrix: &ChromMatrix, cfg: IceConfig) -> BinMetadata {
     let mut sum_s = 0.0;
     let mut cnt_s = 0usize;
     for i in 0..n {
-        if bias[i] > 0.0 && s[i] > 0.0 {
-            sum_s += s[i];
-            cnt_s += 1;
+        if bias[i] > 0.0 {
+            if s[i] > 0.0 {
+                sum_s += s[i];
+                cnt_s += 1;
+            } else {
+                bias[i] = 0.0;
+            }
         }
     }
     if cnt_s > 0 {
@@ -360,5 +367,141 @@ mod tests {
         // d = 0, 1 are ignored
         assert_eq!(exp.get(0), 0.0);
         assert_eq!(exp.get(1), 0.0);
+    }
+
+    #[test]
+    fn expected_curve_marks_zero_valid_pair_diagonals_as_nan() {
+        // Only bins 0 and 2 are valid -> valid pairs exist only at d = 0 and d = 2.
+        // Diagonals d = 3, 4 have valid_pairs[d] == 0 and must be NaN.
+        let mat = ChromMatrix::from_triplets(
+            "chr1".into(),
+            50_000,
+            10_000,
+            5,
+            4,
+            vec![(0, 2, 12.0)],
+        );
+        let bins = BinMetadata::from_weights(
+            vec![0.5, f64::NAN, 0.5, f64::NAN, f64::NAN],
+            false,
+            2,
+        );
+        let exp = ExpectedCurve::compute(&mat, &bins, 4);
+        assert_eq!(exp.valid_pairs[2], 1);
+        assert!((exp.values[2] - 3.0).abs() < 1e-12);
+        assert_eq!(exp.valid_pairs[3], 0);
+        assert!(exp.values[3].is_nan(), "expected NaN at d=3, got {}", exp.values[3]);
+        assert!(exp.get(3).is_nan());
+        assert_eq!(exp.valid_pairs[4], 0);
+        assert!(exp.values[4].is_nan(), "expected NaN at d=4, got {}", exp.values[4]);
+    }
+
+    #[test]
+    fn balance_ice_converges_and_zeros_isolated_bins() {
+        // Build a synthetic 20-bin matrix with strongly varying bin biases (1x..5x)
+        // plus one isolated bin (bin 19) that only interacts below ignore_diags.
+        let n = 20usize;
+        let true_bias: Vec<f64> = (0..n)
+            .map(|i| if i == 19 { 0.0 } else { 1.0 + ((i % 5) as f64) })
+            .collect();
+        let mut triplets = Vec::new();
+        for i in 0..19 {
+            for j in (i + 2)..19 {
+                let d = (j - i) as f64;
+                let cnt = (100.0 / d) * true_bias[i] * true_bias[j];
+                triplets.push((i, j, cnt));
+            }
+        }
+        // Bin 19 only has a d = 1 contact (ignored by ignore_diags = 2).
+        triplets.push((18, 19, 50.0));
+
+        let mat = ChromMatrix::from_triplets("chrB".into(), 200_000, 10_000, n, 19, triplets);
+        let cfg = IceConfig {
+            ignore_diags: 2,
+            min_nnz: 1,
+            min_count: 0.0,
+            mad_max: 0.0,
+            max_iters: 200,
+            tol: 1e-8,
+        };
+        let bins = balance_ice(&mat, cfg);
+
+        assert!(!bins.valid[19], "isolated bin must be masked invalid");
+        assert_eq!(bins.weights[19], 0.0);
+        for (i, &is_valid) in bins.valid.iter().enumerate().take(19) {
+            assert!(is_valid, "bin {i} should be valid");
+        }
+
+        // Verify balanced marginals of all valid bins converge to 1.0.
+        let mut marg = vec![0.0f64; n];
+        for i in 0..n {
+            if !bins.valid[i] {
+                continue;
+            }
+            let (cols, counts) = mat.row(i);
+            for (&j_u32, &c) in cols.iter().zip(counts.iter()) {
+                let j = j_u32 as usize;
+                if j - i >= cfg.ignore_diags && bins.valid[j] {
+                    let v = c * bins.weights[i] * bins.weights[j];
+                    marg[i] += v;
+                    marg[j] += v;
+                }
+            }
+        }
+        for (i, &m) in marg.iter().enumerate().take(19) {
+            assert!(
+                (m - 1.0).abs() < 1e-3,
+                "bin {i} balanced marginal did not converge to 1.0: got {m}"
+            );
+        }
+
+        // Also test max_iters = 0 with a bin whose only neighbor gets dropped by min_nnz:
+        // final rescaling must zero out any bin with bias[i] > 0 && s[i] <= 0.
+        let mat_iso = ChromMatrix::from_triplets(
+            "chrI".into(),
+            60_000,
+            10_000,
+            6,
+            5,
+            vec![(0, 2, 10.0), (0, 3, 10.0), (2, 4, 10.0), (1, 5, 10.0)],
+        );
+        let bins_zero_iter = balance_ice(
+            &mat_iso,
+            IceConfig {
+                ignore_diags: 2,
+                min_nnz: 2, // only bins 0 and 2 pass; bin 0's neighbor 3 is inactive -> bin 0 has contact with 2 only
+                min_count: 0.0,
+                mad_max: 0.0,
+                max_iters: 0,
+                tol: 1e-5,
+            },
+        );
+        // Bins 0 and 2 interact with each other so remain valid; bins 1,3,4,5 have nnz < 2 -> invalid.
+        assert!(bins_zero_iter.valid[0] && bins_zero_iter.valid[2]);
+        assert!(!bins_zero_iter.valid[1] && !bins_zero_iter.valid[3]);
+
+        // Now force bin 0 to pass min_nnz=2 only via contacts to inactive neighbors (nnz=1 each):
+        // With max_iters=0, s[0] == 0 in final rescaling -> must be zeroed out!
+        let mat_orphan = ChromMatrix::from_triplets(
+            "chrO".into(),
+            60_000,
+            10_000,
+            6,
+            5,
+            vec![(0, 2, 100.0), (0, 3, 100.0)],
+        );
+        let bins_orphan = balance_ice(
+            &mat_orphan,
+            IceConfig {
+                ignore_diags: 2,
+                min_nnz: 2,
+                min_count: 0.0,
+                mad_max: 0.0,
+                max_iters: 0,
+                tol: 1e-5,
+            },
+        );
+        assert!(!bins_orphan.valid[0], "bin with s[i]==0 in final rescale must be zeroed");
+        assert_eq!(bins_orphan.weights[0], 0.0);
     }
 }

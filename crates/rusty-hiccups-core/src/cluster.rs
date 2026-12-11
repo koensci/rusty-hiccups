@@ -78,7 +78,9 @@ pub struct ClusterConfig {
     pub double_fold: f64,
     /// Minimum fold enrichment over EITHER Donut OR Lower-Left (default `2.0`).
     pub single_fold: f64,
-    /// Minimum fold enrichment over Horizontal and Vertical (default `1.5`).
+    /// Minimum fold enrichment over Horizontal and Vertical backgrounds
+    /// (default `1.5`, matching `cooltools dots` `enrichment_factor_vh=1.5`;
+    /// set to `0.0` for strict Rao et al. 2014 no-HV-fold behavior).
     pub hv_fold: f64,
     /// Sort pixels by raw observed count when picking cluster summits (default `true`, matching Juicer & `cooltools`).
     pub sort_by_raw: bool,
@@ -104,9 +106,27 @@ impl ClusterConfig {
     }
 }
 
+#[inline]
+fn passes_fold(px: &EnrichedPixel, cfg: ClusterConfig) -> bool {
+    let fd = px.fold[KERNEL_DONUT];
+    let fll = px.fold[KERNEL_LOWER_LEFT];
+    let fh = px.fold[KERNEL_HORIZONTAL];
+    let fv = px.fold[KERNEL_VERTICAL];
+    fd >= cfg.double_fold
+        && fll >= cfg.double_fold
+        && (fd >= cfg.single_fold || fll >= cfg.single_fold)
+        && fh >= cfg.hv_fold
+        && fv >= cfg.hv_fold
+}
+
 /// Cluster all 4-kernel FDR-significant pixels on a chromosome using Juicer HiCCUPS greedy
 /// centroid radius clustering, then apply post-clustering empirical fold-enrichment and
 /// singleton `sum_q` filtering (matching Rao et al. 2014 & `cooltools.cluster_filtering_hiccups`).
+///
+/// Only pixels passing empirical fold-enrichment thresholds (`passes_fold`) may initiate a
+/// cluster as a summit, ensuring a stripe-adjacent pixel failing optional `hv_fold` (or `D`/`LL`
+/// fold) cannot swallow and erase an adjacent valid loop pixel, while valid summits still absorb
+/// flanking FDR-significant neighbors for accurate cluster sizing and orphan filtering.
 ///
 /// Uses a spatial hash grid of cell size `ceil(radius_bins)` for fast neighbor lookups,
 /// with 100% deterministic ordering.
@@ -167,16 +187,20 @@ pub fn cluster_enriched_pixels(
         if assigned[seed_idx] {
             continue;
         }
+        let seed = &pixels[seed_idx];
+        if !passes_fold(seed, cfg) {
+            continue;
+        }
         assigned[seed_idx] = true;
         members.clear();
         members.push(seed_idx);
 
-        let seed = &pixels[seed_idx];
         let seed_i = seed.i as f64;
         let seed_j = seed.j as f64;
         let mut cen_i = seed_i;
         let mut cen_j = seed_j;
         let mut rad = r_bins;
+        let mut last_max_d = 0.0f64;
 
         // Iteratively expand ball around updated centroid (Juicer HiCCUPS centroid clustering),
         // bounded strictly within `max_rad_bins` of the summit so dense pericentromeric or
@@ -236,25 +260,11 @@ pub fn cluster_enriched_pixels(
                     max_d = dist;
                 }
             }
+            last_max_d = max_d;
             rad = (max_d + r_bins).min(max_rad_bins);
         }
 
-        // Post-clustering empirical HiCCUPS / cooltools filtering on cluster summit:
         let cluster_size = members.len();
-        let fd = seed.fold[KERNEL_DONUT];
-        let fll = seed.fold[KERNEL_LOWER_LEFT];
-        let fh = seed.fold[KERNEL_HORIZONTAL];
-        let fv = seed.fold[KERNEL_VERTICAL];
-
-        let passes_fold = fd >= cfg.double_fold
-            && fll >= cfg.double_fold
-            && (fd >= cfg.single_fold || fll >= cfg.single_fold)
-            && fh >= cfg.hv_fold
-            && fv >= cfg.hv_fold;
-
-        if !passes_fold {
-            continue;
-        }
         if cluster_size == 1 && seed.sum_q() > cfg.sum_q_singleton {
             continue;
         }
@@ -268,7 +278,7 @@ pub fn cluster_enriched_pixels(
         let cluster_radius_bp = if cluster_size == 1 {
             0
         } else {
-            ((rad - r_bins).max(0.0) * (resolution as f64)).round() as u64
+            (last_max_d * (resolution as f64)).round() as u64
         };
 
         calls.push(LoopCall {
@@ -352,5 +362,78 @@ mod tests {
             (calls[1].bin1, calls[1].bin2, calls[1].cluster_size),
             (200, 300, 1)
         );
+    }
+
+    #[test]
+    fn cluster_radius_bp_exact_when_max_radius_equals_radius() {
+        // Two pixels 2 bins apart (20 kb at 10 kb resolution) with max_radius_bp == radius_bp == 20_000.
+        // Centroid is halfway between (50, 100) and (52, 100) -> (51.0, 100.0); true radius is 1.0 bin = 10_000 bp.
+        let pixels = vec![
+            mk_pixel(50, 100, 1.0, 0.001, 3.0),
+            mk_pixel(52, 100, 0.8, 0.001, 3.0),
+        ];
+        let cfg = ClusterConfig {
+            radius_bp: 20_000,
+            max_radius_bp: 20_000,
+            sum_q_singleton: 0.02,
+            double_fold: 1.75,
+            single_fold: 2.0,
+            hv_fold: 1.5,
+            sort_by_raw: true,
+        };
+        let calls = cluster_enriched_pixels("chr1", 10_000_000, 10_000, &pixels, cfg);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].cluster_size, 2);
+        assert_eq!(
+            calls[0].cluster_radius_bp, 10_000,
+            "cluster_radius_bp must report true Euclidean radius even when max_radius_bp == radius_bp"
+        );
+    }
+
+    #[test]
+    fn stripe_pixel_failing_hv_fold_does_not_erase_valid_neighbor() {
+        // Higher-observed stripe-adjacent pixel fails optional hv_fold=1.5 (H=1.2),
+        // while its immediate neighbor (1 bin away) passes all fold thresholds.
+        let stripe_px = EnrichedPixel {
+            i: 50,
+            j: 100,
+            observed: 200.0,
+            balanced: 2.0,
+            expected: [50.0, 50.0, 166.0, 50.0],
+            fold: [4.0, 4.0, 1.2, 4.0],
+            p_values: [1e-10; 4],
+            q_values: [1e-8; 4],
+            peak_width: 2,
+            donut_width: 5,
+        };
+        let valid_px = EnrichedPixel {
+            i: 51,
+            j: 100,
+            observed: 150.0,
+            balanced: 1.5,
+            expected: [40.0; 4],
+            fold: [3.75, 3.75, 2.5, 2.5],
+            p_values: [1e-9; 4],
+            q_values: [1e-7; 4],
+            peak_width: 2,
+            donut_width: 5,
+        };
+
+        let cfg = ClusterConfig {
+            radius_bp: 20_000,
+            max_radius_bp: 40_000,
+            sum_q_singleton: 0.02,
+            double_fold: 1.75,
+            single_fold: 2.0,
+            hv_fold: 1.5,
+            sort_by_raw: true,
+        };
+        let calls = cluster_enriched_pixels("chr1", 10_000_000, 10_000, &[stripe_px, valid_px], cfg);
+        assert_eq!(calls.len(), 1, "valid neighbor must not be swallowed/erased");
+        assert_eq!((calls[0].bin1, calls[0].bin2), (51, 100));
+        assert_eq!(calls[0].cluster_size, 2);
+
+        // And verify default_for_resolution uses hv_fold = 1.5 (matching cooltools dots).
+        assert_eq!(ClusterConfig::default_for_resolution(10_000).hv_fold, 1.5);
     }
 }

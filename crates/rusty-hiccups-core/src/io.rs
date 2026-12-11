@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use flate2::read::MultiGzDecoder;
 use thiserror::Error;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::expected::{IceConfig, balance_ice};
 use crate::matrix::{BinMetadata, ChromData, ChromMatrix};
@@ -77,6 +77,11 @@ impl CoolerUri {
     /// Parse `"path/to/file.mcool::resolutions/10000"`, `"path/to/file.cool"`,
     /// or `"path/to/file.mcool"` with an optional `resolution` override.
     pub fn parse(uri: &str, resolution: Option<u64>) -> Result<Self, IoError> {
+        if resolution == Some(0) {
+            return Err(IoError::InvalidCoolerUri(
+                "Requested resolution must be > 0".into(),
+            ));
+        }
         if let Some((path_part, group_part)) = uri.split_once("::") {
             let group = group_part.trim_matches('/').to_string();
             Ok(Self {
@@ -230,11 +235,16 @@ impl CoolerReader {
                     "{} requires --resolution or `::resolutions/<bp>`",
                     parsed.path.display()
                 )));
-            } else if !parsed.group.is_empty()
-                && file.group(&parsed.group).is_err()
-                && file.group("chroms").is_ok()
-            {
-                parsed.group.clear();
+            } else if !parsed.group.is_empty() && file.group(&parsed.group).is_err() {
+                if file.group("chroms").is_ok() {
+                    parsed.group.clear();
+                } else {
+                    return Err(IoError::InvalidCoolerUri(format!(
+                        "Group '{}' not found in {}",
+                        parsed.group,
+                        parsed.path.display()
+                    )));
+                }
             }
             let grp_path = if parsed.group.is_empty() {
                 "/"
@@ -242,42 +252,17 @@ impl CoolerReader {
                 parsed.group.as_str()
             };
             let base_group = file.group(grp_path)?;
-            let res_bp = resolution
-                .or_else(|| {
-                    base_group
-                        .attr("bin-size")
-                        .ok()
-                        .and_then(|a| a.read_scalar::<i64>().ok())
-                        .and_then(|v| u64::try_from(v).ok())
-                })
-                .ok_or_else(|| {
-                    IoError::InvalidCoolerUri("Could not determine Cooler bin-size".into())
-                })?;
+            let res_bp = read_cooler_resolution_c(&base_group, resolution)?;
+            let chroms = read_cooler_chroms_c(&base_group)?;
 
-            let names_raw: Vec<hdf5_metno::types::FixedAscii<64>> = base_group
-                .dataset("chroms/name")?
-                .read_1d()?
-                .into_iter()
-                .collect();
-            let lengths: Vec<i64> = base_group
-                .dataset("chroms/length")?
-                .read_1d()?
-                .into_iter()
-                .collect();
-            let chrom_offsets: Vec<i64> = base_group
-                .dataset("indexes/chrom_offset")?
-                .read_1d()?
-                .into_iter()
-                .collect();
-            let mut chroms = Vec::with_capacity(names_raw.len());
-            for (idx, name) in names_raw.into_iter().enumerate() {
-                chroms.push(ChromInfo {
-                    name: name.as_str().trim_end_matches('\0').to_string(),
-                    length: lengths[idx] as u64,
-                    bin_start: chrom_offsets[idx] as usize,
-                    bin_end: chrom_offsets[idx + 1] as usize,
-                });
-            }
+            info!(
+                path = %parsed.path.display(),
+                group = %grp_path,
+                resolution = res_bp,
+                n_chroms = chroms.len(),
+                "Opened Cooler via hdf5-c reader"
+            );
+
             Ok(Self {
                 uri: parsed,
                 resolution: res_bp,
@@ -350,6 +335,20 @@ impl CoolerReader {
         };
 
         let n_bins = info.n_bins();
+        if n_bins == 0 {
+            let matrix = ChromMatrix::from_csr(
+                info.name.clone(),
+                info.length,
+                self.resolution,
+                0,
+                opts.max_dist_bins,
+                vec![0usize],
+                Vec::new(),
+                Vec::new(),
+            );
+            let bins = BinMetadata::from_weights(Vec::new(), false, opts.default_ignore_diags);
+            return Ok(ChromData { matrix, bins });
+        }
         let bin_start = info.bin_start as u64;
         let bin_end = info.bin_end as u64;
 
@@ -357,6 +356,16 @@ impl CoolerReader {
         let offsets = self
             .ds_bin1_off
             .read_i64_region(&[bin_start], &[(n_bins as u64) + 1])?;
+        if offsets.len() != n_bins + 1 || offsets[0] < 0 || offsets[n_bins] < offsets[0] {
+            return Err(IoError::Malformed(format!(
+                "Invalid indexes/bin1_offset for '{}': len={} (expected {}), range=[{:?}, {:?}]",
+                info.name,
+                offsets.len(),
+                n_bins + 1,
+                offsets.first(),
+                offsets.last()
+            )));
+        }
         let pix_start = offsets[0] as u64;
         let pix_end = offsets[n_bins] as u64;
         let total_pix = pix_end.saturating_sub(pix_start);
@@ -457,9 +466,12 @@ impl CoolerReader {
             )
         } else {
             // Defensive fallback if an unconventional Cooler file had unsorted pixels.
-            let mut triplets = Vec::with_capacity(col_idx.len());
-            // Re-scan if unsorted via triplets from chunked read isn't needed if we keep row ids;
-            // instead, since `row_ptr` counts aren't aligned with unsorted `col_idx`, rebuild via a second pass.
+            // Drop the first-pass CSR buffers before allocating triplets to avoid doubling peak RAM.
+            let est_cap = col_idx.len();
+            drop(row_ptr);
+            drop(col_idx);
+            drop(counts);
+            let mut triplets = Vec::with_capacity(est_cap);
             let mut cursor2 = pix_start;
             while cursor2 < pix_end {
                 let chunk_len = (pix_end - cursor2).min(PIXEL_READ_CHUNK);
@@ -467,8 +479,13 @@ impl CoolerReader {
                 let b2_chunk = ds_b2.read_i64_region(&[cursor2], &[chunk_len])?;
                 let cnt_chunk = ds_cnt.read_f64_region(&[cursor2], &[chunk_len])?;
                 for k in 0..(chunk_len as usize) {
-                    let u1 = b1_chunk[k] as u64;
-                    let u2 = b2_chunk[k] as u64;
+                    let raw_b1 = b1_chunk[k];
+                    let raw_b2 = b2_chunk[k];
+                    if raw_b1 < 0 || raw_b2 < 0 {
+                        continue;
+                    }
+                    let u1 = raw_b1 as u64;
+                    let u2 = raw_b2 as u64;
                     if u1 >= bin_start && u1 < bin_end && u2 > u1 && u2 < bin_end {
                         let d = u2 - u1;
                         if d <= max_d && cnt_chunk[k].is_finite() && cnt_chunk[k] > 0.0 {
@@ -505,7 +522,23 @@ impl CoolerReader {
                     .and_then(attr_as_usize_pure)
                     .unwrap_or(opts.default_ignore_diags);
                 let raw_weights = ds_w.read_f64_region(&[bin_start], &[n_bins as u64])?;
-                BinMetadata::from_weights(raw_weights, divisive, ignore_diags)
+                let loaded = BinMetadata::from_weights(raw_weights, divisive, ignore_diags);
+                if !loaded.valid.iter().any(|&v| v) && matrix.nnz() > 0 && opts.balance_if_missing {
+                    warn!(
+                        chrom = %info.name,
+                        weight = %opts.weight_name,
+                        "Weight column has no finite positive weights; falling back to cis ICE balancing"
+                    );
+                    balance_ice(
+                        &matrix,
+                        IceConfig {
+                            ignore_diags,
+                            ..IceConfig::default()
+                        },
+                    )
+                } else {
+                    loaded
+                }
             }
             Err(_) if opts.balance_if_missing => {
                 info!(
@@ -540,19 +573,63 @@ impl CoolerReader {
         };
         let grp = self.file.group(grp_path)?;
         let n_bins = info.n_bins();
+        if n_bins == 0 {
+            let matrix = ChromMatrix::from_csr(
+                info.name.clone(),
+                info.length,
+                self.resolution,
+                0,
+                opts.max_dist_bins,
+                vec![0usize],
+                Vec::new(),
+                Vec::new(),
+            );
+            let bins = BinMetadata::from_weights(Vec::new(), false, opts.default_ignore_diags);
+            return Ok(ChromData { matrix, bins });
+        }
         let bin_start = info.bin_start;
         let bin_end = info.bin_end;
 
         let ds_off = grp.dataset("indexes/bin1_offset")?;
         let offsets: Vec<i64> = ds_off.read_slice_1d(bin_start..=bin_end)?.to_vec();
+        if offsets.len() != n_bins + 1 || offsets[0] < 0 || offsets[n_bins] < offsets[0] {
+            return Err(IoError::Malformed(format!(
+                "Invalid indexes/bin1_offset for '{}': len={} (expected {}), range=[{:?}, {:?}]",
+                info.name,
+                offsets.len(),
+                n_bins + 1,
+                offsets.first(),
+                offsets.last()
+            )));
+        }
         let pix_start = offsets[0] as usize;
         let pix_end = offsets[n_bins] as usize;
+        let total_pix = pix_end.saturating_sub(pix_start);
+
+        debug!(
+            chrom = %info.name,
+            n_bins,
+            pix_start,
+            pix_end,
+            total_pix,
+            max_dist_bins = opts.max_dist_bins,
+            "Streaming chromosome pixels from Cooler via hdf5-c"
+        );
 
         let ds_b1 = grp.dataset("pixels/bin1_id")?;
         let ds_b2 = grp.dataset("pixels/bin2_id")?;
         let ds_cnt = grp.dataset("pixels/count")?;
 
-        let mut triplets = Vec::new();
+        // Stream directly into CSR arrays with linear growth steps (matching hdf5-pure).
+        let init_cap = total_pix.min(CSR_GROW_STEP);
+        let mut row_ptr = vec![0usize; n_bins + 1];
+        let mut col_idx: Vec<u32> = Vec::with_capacity(init_cap);
+        let mut counts: Vec<f64> = Vec::with_capacity(init_cap);
+        let mut is_sorted = true;
+        let mut last_row: usize = 0;
+        let mut last_col: u32 = 0;
+        let mut has_prev = false;
+
         let mut cursor = pix_start;
         while cursor < pix_end {
             let end = (cursor + PIXEL_READ_CHUNK as usize).min(pix_end);
@@ -560,55 +637,145 @@ impl CoolerReader {
             let b2_chunk: Vec<i64> = ds_b2.read_slice_1d(cursor..end)?.to_vec();
             let cnt_chunk: Vec<f64> = ds_cnt.read_slice_1d(cursor..end)?.to_vec();
             for k in 0..b1_chunk.len() {
-                let u1 = b1_chunk[k] as usize;
-                let u2 = b2_chunk[k] as usize;
-                if u1 >= bin_start
-                    && u1 < bin_end
-                    && u2 > u1
-                    && u2 < bin_end
-                    && (u2 - u1) <= opts.max_dist_bins
-                    && cnt_chunk[k].is_finite()
-                    && cnt_chunk[k] > 0.0
-                {
-                    triplets.push((u1 - bin_start, u2 - bin_start, cnt_chunk[k]));
+                let raw_b1 = b1_chunk[k];
+                let raw_b2 = b2_chunk[k];
+                if raw_b1 < 0 || raw_b2 < 0 {
+                    continue;
                 }
+                let u1 = raw_b1 as usize;
+                let u2 = raw_b2 as usize;
+                if u1 < bin_start || u1 >= bin_end || u2 <= u1 || u2 >= bin_end {
+                    continue;
+                }
+                if u2 - u1 > opts.max_dist_bins {
+                    continue;
+                }
+                let val = cnt_chunk[k];
+                if !val.is_finite() || val <= 0.0 {
+                    continue;
+                }
+
+                let local_r = u1 - bin_start;
+                let local_c = (u2 - bin_start) as u32;
+                if has_prev
+                    && (local_r < last_row || (local_r == last_row && local_c <= last_col))
+                {
+                    is_sorted = false;
+                }
+                has_prev = true;
+                last_row = local_r;
+                last_col = local_c;
+
+                if col_idx.len() == col_idx.capacity() {
+                    let rem_est = pix_end - cursor;
+                    let step = rem_est.clamp(65_536, CSR_GROW_STEP);
+                    col_idx.reserve_exact(step);
+                    counts.reserve_exact(step);
+                }
+
+                row_ptr[local_r + 1] += 1;
+                col_idx.push(local_c);
+                counts.push(val);
             }
             cursor = end;
         }
 
-        let matrix = ChromMatrix::from_triplets(
-            info.name.clone(),
-            info.length,
-            self.resolution,
-            n_bins,
-            opts.max_dist_bins,
-            triplets,
-        );
+        let matrix = if is_sorted {
+            for r in 0..n_bins {
+                row_ptr[r + 1] += row_ptr[r];
+            }
+            ChromMatrix::from_csr(
+                info.name.clone(),
+                info.length,
+                self.resolution,
+                n_bins,
+                opts.max_dist_bins,
+                row_ptr,
+                col_idx,
+                counts,
+            )
+        } else {
+            let est_cap = col_idx.len();
+            drop(row_ptr);
+            drop(col_idx);
+            drop(counts);
+            let mut triplets = Vec::with_capacity(est_cap);
+            let mut cursor2 = pix_start;
+            while cursor2 < pix_end {
+                let end = (cursor2 + PIXEL_READ_CHUNK as usize).min(pix_end);
+                let b1_chunk: Vec<i64> = ds_b1.read_slice_1d(cursor2..end)?.to_vec();
+                let b2_chunk: Vec<i64> = ds_b2.read_slice_1d(cursor2..end)?.to_vec();
+                let cnt_chunk: Vec<f64> = ds_cnt.read_slice_1d(cursor2..end)?.to_vec();
+                for k in 0..b1_chunk.len() {
+                    let raw_b1 = b1_chunk[k];
+                    let raw_b2 = b2_chunk[k];
+                    if raw_b1 < 0 || raw_b2 < 0 {
+                        continue;
+                    }
+                    let u1 = raw_b1 as usize;
+                    let u2 = raw_b2 as usize;
+                    if u1 >= bin_start
+                        && u1 < bin_end
+                        && u2 > u1
+                        && u2 < bin_end
+                        && (u2 - u1) <= opts.max_dist_bins
+                        && cnt_chunk[k].is_finite()
+                        && cnt_chunk[k] > 0.0
+                    {
+                        triplets.push((u1 - bin_start, u2 - bin_start, cnt_chunk[k]));
+                    }
+                }
+                cursor2 = end;
+            }
+            ChromMatrix::from_triplets(
+                info.name.clone(),
+                info.length,
+                self.resolution,
+                n_bins,
+                opts.max_dist_bins,
+                triplets,
+            )
+        };
 
         let weight_path = format!("bins/{}", opts.weight_name);
         let bins = match grp.dataset(&weight_path) {
             Ok(ds_w) => {
                 let raw_weights: Vec<f64> = ds_w.read_slice_1d(bin_start..bin_end)?.to_vec();
-                let divisive = ds_w
-                    .attr("divisive_weights")
-                    .ok()
-                    .and_then(|a| a.read_scalar::<bool>().ok())
-                    .unwrap_or(false);
-                let ignore_diags = ds_w
-                    .attr("ignore_diags")
-                    .ok()
-                    .and_then(|a| a.read_scalar::<i64>().ok())
-                    .and_then(|v| usize::try_from(v).ok())
+                let divisive = attr_is_truthy_c(&ds_w, "divisive_weights");
+                let ignore_diags = attr_as_usize_c(&ds_w, "ignore_diags")
                     .unwrap_or(opts.default_ignore_diags);
-                BinMetadata::from_weights(raw_weights, divisive, ignore_diags)
+                let loaded = BinMetadata::from_weights(raw_weights, divisive, ignore_diags);
+                if !loaded.valid.iter().any(|&v| v) && matrix.nnz() > 0 && opts.balance_if_missing {
+                    warn!(
+                        chrom = %info.name,
+                        weight = %opts.weight_name,
+                        "Weight column has no finite positive weights; falling back to cis ICE balancing"
+                    );
+                    balance_ice(
+                        &matrix,
+                        IceConfig {
+                            ignore_diags,
+                            ..IceConfig::default()
+                        },
+                    )
+                } else {
+                    loaded
+                }
             }
-            Err(_) if opts.balance_if_missing => balance_ice(
-                &matrix,
-                IceConfig {
-                    ignore_diags: opts.default_ignore_diags,
-                    ..IceConfig::default()
-                },
-            ),
+            Err(_) if opts.balance_if_missing => {
+                info!(
+                    chrom = %info.name,
+                    weight = %opts.weight_name,
+                    "Weight column absent; running cis ICE balancing"
+                );
+                balance_ice(
+                    &matrix,
+                    IceConfig {
+                        ignore_diags: opts.default_ignore_diags,
+                        ..IceConfig::default()
+                    },
+                )
+            }
             Err(e) => return Err(IoError::Hdf5C(e)),
         };
 
@@ -619,26 +786,37 @@ impl CoolerReader {
 #[cfg(feature = "hdf5-pure")]
 fn read_cooler_resolution_pure(
     grp: &hdf5_pure::Group,
-    override_res: Option<u64>,
+    requested_res: Option<u64>,
 ) -> Result<u64, IoError> {
-    if let Ok(attrs) = grp.attrs()
-        && let Some(val) = attrs.get("bin-size").and_then(attr_as_u64_pure)
-        && val > 0
+    let mut file_res = grp
+        .attrs()
+        .ok()
+        .and_then(|attrs| attrs.get("bin-size").and_then(attr_as_u64_pure))
+        .filter(|&v| v > 0);
+
+    if file_res.is_none()
+        && let (Ok(ds_start), Ok(ds_end)) = (grp.dataset("bins/start"), grp.dataset("bins/end"))
+        && let (Ok(starts), Ok(ends)) = (
+            ds_start.read_i64_region(&[0], &[1]),
+            ds_end.read_i64_region(&[0], &[1]),
+        )
+        && !starts.is_empty()
+        && !ends.is_empty()
+        && ends[0] > starts[0]
     {
-        return Ok(val);
+        file_res = Some((ends[0] - starts[0]) as u64);
     }
-    if let Some(res) = override_res {
-        return Ok(res);
+
+    match (file_res, requested_res) {
+        (Some(actual), Some(req)) if actual != req => Err(IoError::InvalidCoolerUri(format!(
+            "Requested resolution {req} bp disagrees with Cooler bin-size {actual} bp"
+        ))),
+        (Some(actual), _) => Ok(actual),
+        (None, Some(req)) if req > 0 => Ok(req),
+        _ => Err(IoError::InvalidCoolerUri(
+            "Could not determine bin-size from Cooler metadata".into(),
+        )),
     }
-    // Fall back to inspecting first bin's (end - start).
-    let starts = grp.dataset("bins/start")?.read_i64_region(&[0], &[1])?;
-    let ends = grp.dataset("bins/end")?.read_i64_region(&[0], &[1])?;
-    if !starts.is_empty() && ends[0] > starts[0] {
-        return Ok((ends[0] - starts[0]) as u64);
-    }
-    Err(IoError::InvalidCoolerUri(
-        "Could not determine bin-size from Cooler metadata".into(),
-    ))
 }
 
 #[cfg(feature = "hdf5-pure")]
@@ -659,14 +837,189 @@ fn read_cooler_chroms_pure(grp: &hdf5_pure::Group) -> Result<Vec<ChromInfo>, IoE
     let mut out = Vec::with_capacity(names.len());
     for i in 0..names.len() {
         let clean_name = names[i].trim_end_matches('\0').to_string();
+        if offsets[i] < 0 || offsets[i + 1] < offsets[i] {
+            return Err(IoError::Malformed(format!(
+                "Invalid chrom_offset for '{}': [{}, {})",
+                clean_name,
+                offsets[i],
+                offsets[i + 1]
+            )));
+        }
         out.push(ChromInfo {
             name: clean_name,
             length: lengths[i].max(0) as u64,
-            bin_start: offsets[i].max(0) as usize,
-            bin_end: offsets[i + 1].max(0) as usize,
+            bin_start: offsets[i] as usize,
+            bin_end: offsets[i + 1] as usize,
         });
     }
     Ok(out)
+}
+
+#[cfg(all(feature = "hdf5-c", not(feature = "hdf5-pure")))]
+fn read_cooler_resolution_c(
+    grp: &hdf5_metno::Group,
+    requested_res: Option<u64>,
+) -> Result<u64, IoError> {
+    let mut file_res = grp
+        .attr("bin-size")
+        .ok()
+        .and_then(|a| {
+            a.read_scalar::<i64>()
+                .ok()
+                .and_then(|v| u64::try_from(v).ok())
+                .or_else(|| a.read_scalar::<u64>().ok())
+        })
+        .filter(|&v| v > 0);
+
+    if file_res.is_none()
+        && let (Ok(ds_start), Ok(ds_end)) = (grp.dataset("bins/start"), grp.dataset("bins/end"))
+        && let (Ok(starts), Ok(ends)) = (
+            ds_start.read_slice_1d::<i64, _>(0..1),
+            ds_end.read_slice_1d::<i64, _>(0..1),
+        )
+        && !starts.is_empty()
+        && !ends.is_empty()
+        && ends[0] > starts[0]
+    {
+        file_res = Some((ends[0] - starts[0]) as u64);
+    }
+
+    match (file_res, requested_res) {
+        (Some(actual), Some(req)) if actual != req => Err(IoError::InvalidCoolerUri(format!(
+            "Requested resolution {req} bp disagrees with Cooler bin-size {actual} bp"
+        ))),
+        (Some(actual), _) => Ok(actual),
+        (None, Some(req)) if req > 0 => Ok(req),
+        _ => Err(IoError::InvalidCoolerUri(
+            "Could not determine bin-size from Cooler metadata".into(),
+        )),
+    }
+}
+
+#[cfg(all(feature = "hdf5-c", not(feature = "hdf5-pure")))]
+fn read_cooler_chrom_names_c(ds: &hdf5_metno::Dataset) -> Result<Vec<String>, IoError> {
+    use hdf5_metno::types::{FixedAscii, FixedUnicode, VarLenAscii, VarLenUnicode};
+    if let Ok(v) = ds.read_1d::<VarLenUnicode>() {
+        return Ok(v
+            .into_iter()
+            .map(|s| s.as_str().trim_end_matches('\0').to_string())
+            .collect());
+    }
+    if let Ok(v) = ds.read_1d::<VarLenAscii>() {
+        return Ok(v
+            .into_iter()
+            .map(|s| s.as_str().trim_end_matches('\0').to_string())
+            .collect());
+    }
+    if let Ok(v) = ds.read_1d::<FixedUnicode<64>>() {
+        return Ok(v
+            .into_iter()
+            .map(|s| s.as_str().trim_end_matches('\0').to_string())
+            .collect());
+    }
+    if let Ok(v) = ds.read_1d::<FixedAscii<64>>() {
+        return Ok(v
+            .into_iter()
+            .map(|s| s.as_str().trim_end_matches('\0').to_string())
+            .collect());
+    }
+    if let Ok(v) = ds.read_1d::<FixedUnicode<256>>() {
+        return Ok(v
+            .into_iter()
+            .map(|s| s.as_str().trim_end_matches('\0').to_string())
+            .collect());
+    }
+    let v = ds.read_1d::<FixedAscii<256>>()?;
+    Ok(v.into_iter()
+        .map(|s| s.as_str().trim_end_matches('\0').to_string())
+        .collect())
+}
+
+#[cfg(all(feature = "hdf5-c", not(feature = "hdf5-pure")))]
+fn read_cooler_chroms_c(grp: &hdf5_metno::Group) -> Result<Vec<ChromInfo>, IoError> {
+    let names = read_cooler_chrom_names_c(&grp.dataset("chroms/name")?)?;
+    let lengths: Vec<i64> = grp.dataset("chroms/length")?.read_1d()?.to_vec();
+    let offsets: Vec<i64> = grp.dataset("indexes/chrom_offset")?.read_1d()?.to_vec();
+
+    if names.len() != lengths.len() || offsets.len() != names.len() + 1 {
+        return Err(IoError::Malformed(format!(
+            "Cooler chrom metadata length mismatch: names={}, lengths={}, chrom_offset={}",
+            names.len(),
+            lengths.len(),
+            offsets.len()
+        )));
+    }
+
+    let mut out = Vec::with_capacity(names.len());
+    for (i, clean_name) in names.into_iter().enumerate() {
+        if offsets[i] < 0 || offsets[i + 1] < offsets[i] {
+            return Err(IoError::Malformed(format!(
+                "Invalid chrom_offset for '{}': [{}, {})",
+                clean_name,
+                offsets[i],
+                offsets[i + 1]
+            )));
+        }
+        out.push(ChromInfo {
+            name: clean_name,
+            length: lengths[i].max(0) as u64,
+            bin_start: offsets[i] as usize,
+            bin_end: offsets[i + 1] as usize,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(all(feature = "hdf5-c", not(feature = "hdf5-pure")))]
+fn attr_as_usize_c(ds: &hdf5_metno::Dataset, name: &str) -> Option<usize> {
+    let attr = ds.attr(name).ok()?;
+    attr.read_scalar::<i64>()
+        .ok()
+        .and_then(|v| usize::try_from(v).ok())
+        .or_else(|| {
+            attr.read_scalar::<u64>()
+                .ok()
+                .and_then(|v| usize::try_from(v).ok())
+        })
+}
+
+#[cfg(all(feature = "hdf5-c", not(feature = "hdf5-pure")))]
+fn attr_is_truthy_c(ds: &hdf5_metno::Dataset, name: &str) -> bool {
+    let Ok(attr) = ds.attr(name) else {
+        return false;
+    };
+    if let Ok(b) = attr.read_scalar::<bool>() {
+        return b;
+    }
+    if let Ok(v) = attr.read_scalar::<i64>() {
+        return v != 0;
+    }
+    if let Ok(v) = attr.read_scalar::<u64>() {
+        return v != 0;
+    }
+    use hdf5_metno::types::{FixedAscii, FixedUnicode, VarLenAscii, VarLenUnicode};
+    let s = attr
+        .read_scalar::<VarLenUnicode>()
+        .map(|x| x.as_str().to_string())
+        .or_else(|_| {
+            attr.read_scalar::<VarLenAscii>()
+                .map(|x| x.as_str().to_string())
+        })
+        .or_else(|_| {
+            attr.read_scalar::<FixedUnicode<32>>()
+                .map(|x| x.as_str().to_string())
+        })
+        .or_else(|_| {
+            attr.read_scalar::<FixedAscii<32>>()
+                .map(|x| x.as_str().to_string())
+        });
+    if let Ok(s) = s {
+        return matches!(
+            s.trim_end_matches('\0').trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes"
+        );
+    }
+    false
 }
 
 #[cfg(feature = "hdf5-pure")]
@@ -748,7 +1101,7 @@ pub fn load_pairs_file(path: &Path, opts: &PairsLoadOptions) -> Result<Vec<Chrom
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("gz") || e.eq_ignore_ascii_case("bgz"));
 
-    let reader: Box<dyn BufRead> = if is_gz {
+    let mut reader: Box<dyn BufRead> = if is_gz {
         Box::new(BufReader::with_capacity(
             1 << 20,
             MultiGzDecoder::new(file),
@@ -758,7 +1111,8 @@ pub fn load_pairs_file(path: &Path, opts: &PairsLoadOptions) -> Result<Vec<Chrom
     };
 
     let mut chrom_sizes = opts.chrom_sizes.clone();
-    let mut chrom_order: Vec<String> = Vec::new();
+    let mut header_chrom_order: Vec<String> = Vec::new();
+    let mut data_chrom_order: Vec<String> = Vec::new();
     let mut col_chr1 = 1usize;
     let mut col_pos1 = 2usize;
     let mut col_chr2 = 3usize;
@@ -770,8 +1124,8 @@ pub fn load_pairs_file(path: &Path, opts: &PairsLoadOptions) -> Result<Vec<Chrom
         Some(opts.chrom_filter.iter().map(String::as_str).collect())
     };
 
-    // Per-chromosome accumulated cis triplets (only within max_dist_bins).
-    let mut triplets_by_chrom: HashMap<String, Vec<(usize, usize, f64)>> = HashMap::new();
+    // On-the-fly per-chromosome cis pixel aggregation (bounded by distinct pixels, not raw reads).
+    let mut counts_by_chrom: HashMap<String, HashMap<(u32, u32), u32>> = HashMap::new();
     let mut max_pos_by_chrom: HashMap<String, u64> = HashMap::new();
 
     let res = opts.resolution;
@@ -779,9 +1133,11 @@ pub fn load_pairs_file(path: &Path, opts: &PairsLoadOptions) -> Result<Vec<Chrom
         return Err(IoError::Malformed("resolution must be > 0".into()));
     }
 
-    for line_res in reader.lines() {
-        let line = line_res?;
+    let mut line_buf = String::new();
+    while reader.read_line(&mut line_buf)? > 0 {
+        let line = line_buf.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
+            line_buf.clear();
             continue;
         }
         if let Some(rest) = line.strip_prefix('#') {
@@ -790,8 +1146,8 @@ pub fn load_pairs_file(path: &Path, opts: &PairsLoadOptions) -> Result<Vec<Chrom
                 if let (Some(chr), Some(len_s)) = (parts.next(), parts.next())
                     && let Ok(len) = len_s.parse::<u64>()
                 {
-                    if !chrom_sizes.contains_key(chr) {
-                        chrom_order.push(chr.to_string());
+                    if !header_chrom_order.iter().any(|x| x == chr) {
+                        header_chrom_order.push(chr.to_string());
                     }
                     chrom_sizes.insert(chr.to_string(), len);
                 }
@@ -806,6 +1162,7 @@ pub fn load_pairs_file(path: &Path, opts: &PairsLoadOptions) -> Result<Vec<Chrom
                     }
                 }
             }
+            line_buf.clear();
             continue;
         }
 
@@ -832,50 +1189,79 @@ pub fn load_pairs_file(path: &Path, opts: &PairsLoadOptions) -> Result<Vec<Chrom
             }
         }
         if !ok || c1 != c2 {
+            line_buf.clear();
             continue;
         }
         if let Some(ref allow) = filter_set
             && !allow.contains(c1)
         {
+            line_buf.clear();
             continue;
         }
         let Ok(p1) = p1_s.parse::<u64>() else {
+            line_buf.clear();
             continue;
         };
         let Ok(p2) = p2_s.parse::<u64>() else {
+            line_buf.clear();
             continue;
         };
         // 4DN pairs are 1-based; convert cleanly to 0-based bin index.
         let b1 = (p1.saturating_sub(1) / res) as usize;
         let b2 = (p2.saturating_sub(1) / res) as usize;
         if b1 == b2 {
+            line_buf.clear();
             continue;
         }
         let (i, j) = if b1 < b2 { (b1, b2) } else { (b2, b1) };
         if j - i > opts.max_dist_bins {
+            line_buf.clear();
             continue;
         }
+        let (Ok(i_u32), Ok(j_u32)) = (u32::try_from(i), u32::try_from(j)) else {
+            line_buf.clear();
+            continue;
+        };
 
         let max_p = p1.max(p2);
-        max_pos_by_chrom
-            .entry(c1.to_string())
-            .and_modify(|m| *m = (*m).max(max_p))
-            .or_insert(max_p);
-
-        if let Some(vec) = triplets_by_chrom.get_mut(c1) {
-            vec.push((i, j, 1.0));
-        } else {
-            if !chrom_order.iter().any(|x| x == c1) {
-                chrom_order.push(c1.to_string());
+        if let Some(m) = max_pos_by_chrom.get_mut(c1) {
+            if max_p > *m {
+                *m = max_p;
             }
-            triplets_by_chrom.insert(c1.to_string(), vec![(i, j, 1.0)]);
+        } else {
+            max_pos_by_chrom.insert(c1.to_string(), max_p);
         }
+
+        if let Some(pixel_map) = counts_by_chrom.get_mut(c1) {
+            let entry = pixel_map.entry((i_u32, j_u32)).or_insert(0);
+            *entry = entry.saturating_add(1);
+        } else {
+            data_chrom_order.push(c1.to_string());
+            let mut pixel_map = HashMap::new();
+            pixel_map.insert((i_u32, j_u32), 1u32);
+            counts_by_chrom.insert(c1.to_string(), pixel_map);
+        }
+
+        line_buf.clear();
     }
 
-    // Deterministic chromosome ordering: header order first, then remaining sorted.
-    for chr in opts.chrom_sizes.keys() {
-        if !chrom_order.iter().any(|x| x == chr) {
-            chrom_order.push(chr.clone());
+    // Deterministic chromosome ordering:
+    // 1. `#chromsize:` header order first
+    // 2. remaining `opts.chrom_sizes` keys in lexicographically sorted order
+    // 3. any data-only chromosomes not in headers or `opts.chrom_sizes`, in first-seen order
+    let mut chrom_order = header_chrom_order;
+    let mut extra_chroms: Vec<&String> = opts
+        .chrom_sizes
+        .keys()
+        .filter(|chr| !chrom_order.iter().any(|x| x == *chr))
+        .collect();
+    extra_chroms.sort();
+    for chr in extra_chroms {
+        chrom_order.push(chr.clone());
+    }
+    for chr in data_chrom_order {
+        if !chrom_order.iter().any(|x| x == &chr) {
+            chrom_order.push(chr);
         }
     }
 
@@ -886,7 +1272,7 @@ pub fn load_pairs_file(path: &Path, opts: &PairsLoadOptions) -> Result<Vec<Chrom
         {
             continue;
         }
-        let Some(trips) = triplets_by_chrom.remove(&chrom) else {
+        let Some(pixel_map) = counts_by_chrom.remove(&chrom) else {
             continue;
         };
         let len_bp = chrom_sizes
@@ -898,6 +1284,9 @@ pub fn load_pairs_file(path: &Path, opts: &PairsLoadOptions) -> Result<Vec<Chrom
             continue;
         }
         let n_bins = len_bp.div_ceil(res) as usize;
+        let trips = pixel_map
+            .into_iter()
+            .map(|((i, j), cnt)| (i as usize, j as usize, f64::from(cnt)));
         let matrix = ChromMatrix::from_triplets(
             chrom,
             len_bp,
@@ -966,5 +1355,72 @@ mod tests {
         assert_eq!(chroms[0].matrix.n_bins, 10);
         assert_eq!(chroms[0].matrix.get(0, 1), 5.0);
         assert!(chroms[0].bins.valid.iter().all(|&v| v));
+    }
+
+    #[test]
+    fn cooler_uri_parse_variants() {
+        let u1 = CoolerUri::parse("/tmp/test.mcool::/resolutions/10000/", None).unwrap();
+        assert_eq!(u1.path, PathBuf::from("/tmp/test.mcool"));
+        assert_eq!(u1.group, "resolutions/10000");
+
+        let u2 = CoolerUri::parse("/tmp/test.mcool", Some(5000)).unwrap();
+        assert_eq!(u2.path, PathBuf::from("/tmp/test.mcool"));
+        assert_eq!(u2.group, "resolutions/5000");
+
+        let u3 = CoolerUri::parse("/tmp/single.cool", None).unwrap();
+        assert_eq!(u3.path, PathBuf::from("/tmp/single.cool"));
+        assert!(u3.group.is_empty());
+
+        assert!(CoolerUri::parse("/tmp/test.mcool", Some(0)).is_err());
+    }
+
+    #[test]
+    fn pairs_on_the_fly_aggregation_and_deterministic_chrom_sizes_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi_chrom.pairs");
+        {
+            let mut f = StdFile::create(&path).unwrap();
+            writeln!(f, "## pairs format v1.0").unwrap();
+            writeln!(f, "#columns: readID chr1 pos1 chr2 pos2 strand1 strand2").unwrap();
+            // Intentionally write chromosomes in unsorted order (chrC, chrA, chrB) with
+            // duplicate reads at the same pixel (including reversed orientations) + out-of-band reads.
+            for rep in 0..7 {
+                writeln!(f, "rC{rep}\tchrC\t500\tchrC\t20500\t+\t-").unwrap();
+                writeln!(f, "rA{rep}\tchrA\t20500\tchrA\t500\t+\t-").unwrap();
+                writeln!(f, "rB{rep}\tchrB\t10500\tchrB\t30500\t+\t-").unwrap();
+            }
+            // Additional reversed reads on chrC (0, 2) -> total count must equal 10.
+            for rep in 0..3 {
+                writeln!(f, "rCrev{rep}\tchrC\t25000\tchrC\t1000\t-\t+").unwrap();
+            }
+            // Out-of-band read on chrC (d = 5 > max_dist_bins = 3) -> must be ignored.
+            writeln!(f, "rCfar\tchrC\t500\tchrC\t50500\t+\t-").unwrap();
+        }
+
+        let mut chrom_sizes = HashMap::new();
+        chrom_sizes.insert("chrC".to_string(), 60_000);
+        chrom_sizes.insert("chrB".to_string(), 60_000);
+        chrom_sizes.insert("chrA".to_string(), 60_000);
+
+        let opts = PairsLoadOptions {
+            resolution: 10_000,
+            max_dist_bins: 3,
+            chrom_filter: vec![],
+            chrom_sizes,
+            ice: IceConfig {
+                min_nnz: 1,
+                ignore_diags: 1,
+                ..IceConfig::default()
+            },
+        };
+
+        let chroms = load_pairs_file(&path, &opts).unwrap();
+        let names: Vec<&str> = chroms.iter().map(|c| c.matrix.chrom.as_str()).collect();
+        // No `#chromsize:` header -> must follow deterministic sorted `opts.chrom_sizes` order!
+        assert_eq!(names, vec!["chrA", "chrB", "chrC"]);
+        assert_eq!(chroms[0].matrix.get(0, 2), 7.0);
+        assert_eq!(chroms[1].matrix.get(1, 3), 7.0);
+        assert_eq!(chroms[2].matrix.get(0, 2), 10.0);
+        assert_eq!(chroms[2].matrix.get(0, 5), 0.0);
     }
 }

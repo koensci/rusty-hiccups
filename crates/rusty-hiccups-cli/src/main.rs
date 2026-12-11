@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use rusty_hiccups_core::caller::{HiccupsConfig, call_loops_chrom, write_bedpe};
+use rusty_hiccups_core::caller::{GenomeLoopCaller, HiccupsConfig, write_bedpe};
 use rusty_hiccups_core::cluster::{ClusterConfig, LoopCall};
 use rusty_hiccups_core::expected::IceConfig;
 use rusty_hiccups_core::io::{
@@ -34,7 +34,7 @@ struct Cli {
     #[arg(short = 'r', long = "resolution")]
     resolution: Option<u64>,
 
-    /// Chromosomes to process (comma- or space-separated; default = all chromosomes in file).
+    /// Chromosomes to process (comma-separated or repeated `-c` flag; default = all chromosomes in file).
     #[arg(short = 'c', long = "chroms", value_delimiter = ',')]
     chroms: Vec<String>,
 
@@ -66,7 +66,7 @@ struct Cli {
     #[arg(long = "single-fold", default_value_t = 2.0)]
     single_fold: f64,
 
-    /// Minimum fold enrichment over Horizontal and Vertical backgrounds (default: 1.5).
+    /// Minimum fold enrichment over Horizontal and Vertical backgrounds (default: 1.5, matching cooltools dots; set 0.0 for strict Rao et al. 2014).
     #[arg(long = "hv-fold", default_value_t = 1.5)]
     hv_fold: f64,
 
@@ -147,8 +147,9 @@ fn main() -> Result<()> {
 
     if cli.output == "-" {
         let stdout = io::stdout();
-        let writer = BufWriter::new(stdout.lock());
-        write_bedpe(writer, &all_loops)?;
+        let mut writer = BufWriter::new(stdout.lock());
+        write_bedpe(&mut writer, &all_loops)?;
+        writer.flush()?;
     } else {
         let f = File::create(&cli.output)
             .with_context(|| format!("failed to create output file '{}'", cli.output))?;
@@ -174,6 +175,20 @@ fn is_pairs_input(input: &str) -> bool {
 }
 
 fn build_config(cli: &Cli, resolution: u64) -> Result<HiccupsConfig> {
+    if !cli.fdr.is_finite() || cli.fdr <= 0.0 || cli.fdr > 1.0 {
+        bail!("--fdr must be finite and in (0, 1] (got {})", cli.fdr);
+    }
+    for (flag, val) in [
+        ("--double-fold", cli.double_fold),
+        ("--single-fold", cli.single_fold),
+        ("--hv-fold", cli.hv_fold),
+        ("--sum-q", cli.sum_q),
+    ] {
+        if !val.is_finite() || val < 0.0 {
+            bail!("{flag} must be finite and >= 0 (got {val})");
+        }
+    }
+
     let mut cfg = HiccupsConfig::default_for_resolution(resolution);
 
     if !cli.pw.is_empty() || !cli.ww.is_empty() {
@@ -229,7 +244,27 @@ fn run_cooler(cli: &Cli) -> Result<Vec<LoopCall>> {
     let target_chroms: Vec<String> = if cli.chroms.is_empty() {
         reader.chroms().iter().map(|c| c.name.clone()).collect()
     } else {
-        cli.chroms.clone()
+        let available: HashSet<&str> = reader.chroms().iter().map(|c| c.name.as_str()).collect();
+        let missing: Vec<&str> = cli
+            .chroms
+            .iter()
+            .map(String::as_str)
+            .filter(|c| !available.contains(c))
+            .collect();
+        if !missing.is_empty() {
+            let avail_list: Vec<&str> = reader.chroms().iter().map(|c| c.name.as_str()).collect();
+            bail!(
+                "Chromosome(s) not found in Cooler: {} (available: {})",
+                missing.join(", "),
+                avail_list.join(", ")
+            );
+        }
+        let mut seen = HashSet::new();
+        cli.chroms
+            .iter()
+            .filter(|c| seen.insert(c.as_str()))
+            .cloned()
+            .collect()
     };
 
     let load_opts = CoolerLoadOptions {
@@ -239,9 +274,10 @@ fn run_cooler(cli: &Cli) -> Result<Vec<LoopCall>> {
         balance_if_missing: true,
     };
 
-    // Process one chromosome at a time so peak RSS stays bounded by a single chromosome,
-    // while intra-chromosome slabs and lambda-chunks saturate all Rayon threads.
-    let mut all_loops = Vec::new();
+    // Phase 1: stream one chromosome at a time so peak RSS stays bounded by a single CSR,
+    // merging each chromosome's λ-chunk histograms into genome-wide totals and dropping
+    // the chromosome's matrix immediately before loading the next one.
+    let mut caller = GenomeLoopCaller::new(cfg);
     for chrom in &target_chroms {
         let tc = Instant::now();
         let data = reader
@@ -255,7 +291,12 @@ fn run_cooler(cli: &Cli) -> Result<Vec<LoopCall>> {
             load_secs = format_args!("{:.3}", tc.elapsed().as_secs_f64()),
             "Loaded chromosome banded CSR"
         );
-        let res = call_loops_chrom(&data, &cfg);
+        caller.add_chrom(&data);
+    }
+
+    // Phase 2: finalize exact genome-wide BH-FDR across all target chromosomes and cluster.
+    let mut all_loops = Vec::new();
+    for res in caller.finalize() {
         all_loops.extend(res.loops);
     }
 
@@ -286,9 +327,13 @@ fn run_pairs(cli: &Cli) -> Result<Vec<LoopCall>> {
     let chrom_data = load_pairs_file(&path, &opts)
         .with_context(|| format!("failed to load pairs file '{}'", path.display()))?;
 
+    let mut caller = GenomeLoopCaller::new(cfg);
+    for data in chrom_data {
+        caller.add_chrom(&data);
+    }
+
     let mut all_loops = Vec::new();
-    for data in &chrom_data {
-        let res = call_loops_chrom(data, &cfg);
+    for res in caller.finalize() {
         all_loops.extend(res.loops);
     }
     Ok(all_loops)
