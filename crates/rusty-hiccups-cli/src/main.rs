@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use rusty_hiccups_core::caller::{GenomeLoopCaller, HiccupsConfig, write_bedpe};
 use rusty_hiccups_core::cluster::{ClusterConfig, LoopCall};
 use rusty_hiccups_core::expected::IceConfig;
@@ -17,6 +17,17 @@ use rusty_hiccups_core::io::{
 use rusty_hiccups_core::kernels::KernelSpec;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+
+/// Threshold preset for quick migration from Juicer HiCCUPS or `cooltools dots`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Preset {
+    /// Default: Juicer FDR (`0.1`) + `cooltools` HV-fold guard (`1.5`) + bounded centroid clustering (`2 * radius`).
+    Default,
+    /// Strict Rao et al. 2014 / Juicer HiCCUPS thresholds (`--fdr 0.1 --hv-fold 0.0`, uncapped centroid expansion).
+    Juicer,
+    /// `cooltools dots` CLI threshold defaults (`--fdr 0.02 --hv-fold 1.5`; keeps deterministic Juicer centroid clustering rather than `sklearn.cluster.Birch`).
+    Cooltools,
+}
 
 /// Pure-Rust, CPU-only, ultra-fast, low-memory 4-kernel Juicer HiCCUPS loop caller
 /// for Micro-C, RCMC, and Hi-C (`.mcool`, `.cool`, and `.pairs` / `.pairs.gz`).
@@ -54,9 +65,13 @@ struct Cli {
     #[arg(long = "min-dist")]
     min_dist: Option<u64>,
 
-    /// Per-background Benjamini–Hochberg FDR threshold (default: 0.1).
-    #[arg(long = "fdr", default_value_t = 0.1)]
-    fdr: f64,
+    /// Threshold preset (`default`, `juicer`, or `cooltools`); explicit flags override preset values.
+    #[arg(long = "preset", value_enum, default_value_t = Preset::Default)]
+    preset: Preset,
+
+    /// Per-background Benjamini–Hochberg FDR threshold (default: 0.1, or 0.02 under `--preset cooltools`).
+    #[arg(long = "fdr")]
+    fdr: Option<f64>,
 
     /// Minimum fold enrichment over BOTH Donut and Lower-Left backgrounds (default: 1.75).
     #[arg(long = "double-fold", default_value_t = 1.75)]
@@ -66,9 +81,9 @@ struct Cli {
     #[arg(long = "single-fold", default_value_t = 2.0)]
     single_fold: f64,
 
-    /// Minimum fold enrichment over Horizontal and Vertical backgrounds (default: 1.5, matching cooltools dots; set 0.0 for strict Rao et al. 2014).
-    #[arg(long = "hv-fold", default_value_t = 1.5)]
-    hv_fold: f64,
+    /// Minimum fold enrichment over Horizontal and Vertical backgrounds (default: 1.5, or 0.0 under `--preset juicer`).
+    #[arg(long = "hv-fold")]
+    hv_fold: Option<f64>,
 
     /// Maximum sum of the 4 q-values for singleton (unclustered) pixels (default: 0.02).
     #[arg(long = "sum-q", default_value_t = 0.02)]
@@ -175,13 +190,21 @@ fn is_pairs_input(input: &str) -> bool {
 }
 
 fn build_config(cli: &Cli, resolution: u64) -> Result<HiccupsConfig> {
-    if !cli.fdr.is_finite() || cli.fdr <= 0.0 || cli.fdr > 1.0 {
-        bail!("--fdr must be finite and in (0, 1] (got {})", cli.fdr);
+    let (preset_fdr, preset_hv_fold, uncapped_cluster) = match cli.preset {
+        Preset::Default => (0.1, 1.5, false),
+        Preset::Juicer => (0.1, 0.0, true),
+        Preset::Cooltools => (0.02, 1.5, false),
+    };
+    let fdr = cli.fdr.unwrap_or(preset_fdr);
+    let hv_fold = cli.hv_fold.unwrap_or(preset_hv_fold);
+
+    if !fdr.is_finite() || fdr <= 0.0 || fdr > 1.0 {
+        bail!("--fdr must be finite and in (0, 1] (got {fdr})");
     }
     for (flag, val) in [
         ("--double-fold", cli.double_fold),
         ("--single-fold", cli.single_fold),
-        ("--hv-fold", cli.hv_fold),
+        ("--hv-fold", hv_fold),
         ("--sum-q", cli.sum_q),
     ] {
         if !val.is_finite() || val < 0.0 {
@@ -213,7 +236,7 @@ fn build_config(cli: &Cli, resolution: u64) -> Result<HiccupsConfig> {
         cfg.max_dist_bp = max_d;
     }
     cfg.min_dist_bp = cli.min_dist;
-    cfg.fdr = cli.fdr;
+    cfg.fdr = fdr;
     cfg.max_nans_tolerated = cli.max_nans_tolerated;
     cfg.gap_radius_bins = cli.gap_radius;
 
@@ -222,13 +245,16 @@ fn build_config(cli: &Cli, resolution: u64) -> Result<HiccupsConfig> {
         cluster.radius_bp = rad;
         cluster.max_radius_bp = rad.saturating_mul(2);
     }
+    if uncapped_cluster {
+        cluster.max_radius_bp = cfg.max_dist_bp.max(cluster.radius_bp);
+    }
     if let Some(max_rad) = cli.max_cluster_radius {
         cluster.max_radius_bp = max_rad.max(cluster.radius_bp);
     }
     cluster.sum_q_singleton = cli.sum_q;
     cluster.double_fold = cli.double_fold;
     cluster.single_fold = cli.single_fold;
-    cluster.hv_fold = cli.hv_fold;
+    cluster.hv_fold = hv_fold;
     cluster.sort_by_raw = !cli.sort_by_balanced;
     cfg.cluster = cluster;
 
@@ -337,4 +363,47 @@ fn run_pairs(cli: &Cli) -> Result<Vec<LoopCall>> {
         all_loops.extend(res.loops);
     }
     Ok(all_loops)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_apply_expected_thresholds_and_allow_explicit_overrides() {
+        let cli_def = Cli::parse_from(["rusty-hiccups", "in.cool"]);
+        let cfg_def = build_config(&cli_def, 10_000).unwrap();
+        assert_eq!(cfg_def.fdr, 0.1);
+        assert_eq!(cfg_def.cluster.hv_fold, 1.5);
+        assert_eq!(cfg_def.cluster.max_radius_bp, 40_000);
+
+        let cli_juicer = Cli::parse_from(["rusty-hiccups", "--preset", "juicer", "in.cool"]);
+        let cfg_juicer = build_config(&cli_juicer, 10_000).unwrap();
+        assert_eq!(cfg_juicer.fdr, 0.1);
+        assert_eq!(cfg_juicer.cluster.hv_fold, 0.0);
+        assert_eq!(cfg_juicer.cluster.max_radius_bp, 10_000_000);
+
+        let cli_ct = Cli::parse_from(["rusty-hiccups", "--preset", "cooltools", "in.cool"]);
+        let cfg_ct = build_config(&cli_ct, 10_000).unwrap();
+        assert_eq!(cfg_ct.fdr, 0.02);
+        assert_eq!(cfg_ct.cluster.hv_fold, 1.5);
+        assert_eq!(cfg_ct.cluster.max_radius_bp, 40_000);
+
+        let cli_ovr = Cli::parse_from([
+            "rusty-hiccups",
+            "--preset",
+            "cooltools",
+            "--fdr",
+            "0.1",
+            "--hv-fold",
+            "0.0",
+            "--max-cluster-radius",
+            "60000",
+            "in.cool",
+        ]);
+        let cfg_ovr = build_config(&cli_ovr, 10_000).unwrap();
+        assert_eq!(cfg_ovr.fdr, 0.1);
+        assert_eq!(cfg_ovr.cluster.hv_fold, 0.0);
+        assert_eq!(cfg_ovr.cluster.max_radius_bp, 60_000);
+    }
 }

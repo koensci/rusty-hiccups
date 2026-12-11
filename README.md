@@ -34,7 +34,28 @@ rusty-hiccups input.mcool -r 1000 -c chr2 --pw 5 --ww 10 --max-cluster-radius 80
 
 # Call loops directly from a 4DN .pairs.gz contact file (bins + ICE balances automatically)
 rusty-hiccups contacts.pairs.gz -r 5000 -t 8 -o loops_5kb.bedpe
+
+# Use threshold presets for Juicer HiCCUPS (`--fdr 0.1 --hv-fold 0.0`, uncapped clustering)
+# or `cooltools dots` CLI defaults (`--fdr 0.02 --hv-fold 1.5`); explicit flags override presets
+rusty-hiccups input.mcool::resolutions/10000 --preset juicer -t 8 -o loops_juicer.bedpe
+rusty-hiccups input.mcool::resolutions/10000 --preset cooltools -t 8 -o loops_cooltools.bedpe
 ```
+
+## Differences vs. `cooltools dots` & Juicer HiCCUPS
+
+Across exact-matched pixels, all four local expected backgrounds (`Donut`, `Lower-Left`, `Horizontal`, `Vertical`) correlate with `cooltools dots` at Pearson **$r = 1.000000000000$**. When loop counts differ (~5–8% more calls than `cooltools dots` at matched `--fdr 0.1`), it comes from four intentional design choices:
+
+| Behavior | `rusty-hiccups` (`--preset default`) | `cooltools dots` CLI | Juicer HiCCUPS (Rao et al. 2014) |
+|---|---|---|---|
+| Default `--fdr` | `0.1` (`0.02` with `--preset cooltools`) | `0.02` | `0.1` |
+| Horizontal/Vertical fold (`--hv-fold`) | `1.5` (`0.0` with `--preset juicer`) | `1.5` | None (`0.0`) |
+| Clustering algorithm | Deterministic highest-count-first Juicer centroid ball expansion | `sklearn.cluster.Birch` (insertion-order dependent) | Highest-count-first centroid ball expansion |
+| Fold filter vs. clustering order | **Fold-guarded seeding:** only fold-passing pixels may seed a cluster (prevents stripe-adjacent pixels from erasing valid neighboring summits) | Post-clustering only (stripe pixel with higher count can win cluster and then fail `hv_fold`, dropping the loop) | Post-clustering (no `hv_fold`) |
+| Cluster expansion radius cap | `--max-cluster-radius = 2 * radius` (`40 kb` at `5–10 kb`; uncapped under `--preset juicer`) | Uncapped `Birch` CF-tree | Uncapped |
+| λ-chunk ceiling | Unbounded `2^(k/3)` | Default `40`/`45` (overflows on deep maps unless `--num-lambda-bins 50`) | Fixed lookup |
+| `< 4 kb` resolutions & boundaries | Native `500 bp – 2 kb` presets; `2 * max_w` outer-band padding; 106-bit double-double SATs | CLI rejects `< 4 kb` (Python API required) | Multi-scale `5/10/25 kb` |
+
+*Note: `--preset cooltools` matches `cooltools dots`'s statistical threshold defaults (`--fdr 0.02 --hv-fold 1.5`), but deliberately keeps deterministic fold-guarded centroid clustering rather than re-implementing `sklearn.cluster.Birch`.*
 
 ## Benchmarks (Apple Silicon, `-t 8` / `-p 8`, `--fdr 0.1`)
 
